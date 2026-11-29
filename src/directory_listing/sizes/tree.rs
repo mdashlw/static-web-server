@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// This file is part of Static Web Server.
+// See https://static-web-server.net/ for more information
+// Copyright (C) 2019-present Jose Quintana <joseluisq.net>
+
+//! Compact trees of directory sizes, one per root directory.
+//!
+//! Nodes are stored breadth-first: the children of a node are contiguous and sorted by name,
+//! so a directory is found with one binary search per path component and no path is stored
+//! whole: each directory costs 32 bytes plus its name, however deep it is.
+
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+
+use crate::Result;
+
+/// Index of a node in a `DirTree`; the root is `0`.
+pub(super) type NodeId = u32;
+
+/// A directory of a `DirTree`.
+pub(super) struct Node {
+    /// File name; empty for the root.
+    pub(super) name: Box<OsStr>,
+    /// Recursive size in bytes.
+    pub(super) size: u64,
+    /// Index of the first child; meaningless when `child_count` is `0`.
+    pub(super) first_child: NodeId,
+    pub(super) child_count: u32,
+}
+
+/// Sizes of the directories below one canonical root directory.
+pub(super) struct DirTree {
+    root: PathBuf,
+    nodes: Vec<Node>,
+}
+
+impl DirTree {
+    /// Builds a tree from `nodes` in breadth-first order, as `nodes()` returns them.
+    ///
+    /// `first_child` is recomputed from the child counts. Fails when the nodes don't form a
+    /// tree rooted at the first node, or siblings aren't in strictly increasing name order.
+    pub(super) fn from_breadth_first(root: PathBuf, mut nodes: Vec<Node>) -> Result<Self> {
+        if nodes.is_empty() || u32::try_from(nodes.len()).is_err() {
+            bail!("invalid directory count {}", nodes.len());
+        }
+        let mut next: usize = 1;
+        for i in 0..nodes.len() {
+            let child_count = nodes[i].child_count as usize;
+            if child_count == 0 {
+                continue;
+            }
+            // Children come after their parent, otherwise the nodes would form a cycle
+            let end = next.saturating_add(child_count);
+            if next <= i || end > nodes.len() {
+                bail!("directory {i} has children out of range");
+            }
+            if !is_sorted_by_name(&nodes[next..end]) {
+                bail!("children of directory {i} are not sorted");
+            }
+            nodes[i].first_child = to_node_id(next)?;
+            next = end;
+        }
+        if next != nodes.len() {
+            bail!("{} directories have no parent", nodes.len() - next);
+        }
+        Ok(Self { root, nodes })
+    }
+
+    /// Returns the canonical root directory.
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the nodes in breadth-first order, the root first.
+    pub(super) fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// Returns the node of the canonical directory `dir`, `None` when it isn't in the tree.
+    pub(super) fn find(&self, dir: &Path) -> Option<NodeId> {
+        let mut node = 0;
+        for component in dir.strip_prefix(&self.root).ok()?.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            node = self.child(node, name)?;
+        }
+        Some(node)
+    }
+
+    /// Returns the child directory `name` of `node`.
+    pub(super) fn child(&self, node: NodeId, name: &OsStr) -> Option<NodeId> {
+        let parent = self.nodes.get(node as usize)?;
+        let first = parent.first_child as usize;
+        let children = self.nodes.get(first..first + parent.child_count as usize)?;
+        let i = children
+            .binary_search_by(|child| child.name.as_encoded_bytes().cmp(name.as_encoded_bytes()))
+            .ok()?;
+        to_node_id(first + i).ok()
+    }
+
+    /// Returns the size of `node`, `None` for the root, which is never exposed.
+    pub(super) fn size(&self, node: NodeId) -> Option<u64> {
+        if node == 0 {
+            return None;
+        }
+        self.nodes.get(node as usize).map(|node| node.size)
+    }
+
+    /// Returns the number of directories below the root.
+    pub(super) fn len(&self) -> usize {
+        self.nodes.len() - 1
+    }
+}
+
+/// A directory found by the walk, identified by the order it was found in.
+#[derive(Debug)]
+pub(super) struct WalkedDir {
+    /// Walk id of the parent, lower than the id of the directory itself.
+    pub(super) parent: NodeId,
+    pub(super) name: Box<OsStr>,
+    /// Size of the files directly in the directory, `None` when it couldn't be read.
+    pub(super) own_size: Option<u64>,
+}
+
+/// Builds the tree of `root` from the walked directories, indexed by walk id.
+///
+/// Id `0` is the root. A directory that couldn't be read is left out, root aside. Fails when a
+/// directory's parent doesn't have a lower id, or there are more than `NodeId::MAX`.
+pub(super) fn build(root: PathBuf, mut dirs: Vec<WalkedDir>) -> Result<DirTree> {
+    if dirs.is_empty() {
+        bail!("walk of {} has no root", root.display());
+    }
+    to_node_id(dirs.len())?;
+    let (totals, child_counts) = sum_into_parents(&dirs)?;
+    let children = Children::group(&dirs, &child_counts);
+
+    let mut first_child: NodeId = 1;
+    let mut nodes = Vec::with_capacity(children.ids.len() + 1);
+    for id in children.breadth_first() {
+        let id = id as usize;
+        let child_count = child_counts[id];
+        nodes.push(Node {
+            name: std::mem::take(&mut dirs[id].name),
+            size: totals[id],
+            first_child,
+            child_count,
+        });
+        first_child += child_count;
+    }
+    Ok(DirTree { root, nodes })
+}
+
+/// Returns the recursive size of each directory and its number of readable subdirectories.
+///
+/// Fails unless every parent has a lower id than its children, which the other build steps
+/// rely on to index safely. Walk ids grow from parent to child, so going down the ids adds
+/// each directory to its parent after all of its own subdirectories.
+fn sum_into_parents(dirs: &[WalkedDir]) -> Result<(Vec<u64>, Vec<u32>)> {
+    let mut totals: Vec<u64> = dirs.iter().map(|dir| dir.own_size.unwrap_or(0)).collect();
+    let mut child_counts = vec![0u32; dirs.len()];
+    for id in (1..dirs.len()).rev() {
+        let parent = dirs[id].parent as usize;
+        if parent >= id {
+            bail!("directory {id} was found before its parent {parent}");
+        }
+        if dirs[id].own_size.is_some() {
+            totals[parent] = totals[parent].saturating_add(totals[id]);
+            child_counts[parent] += 1;
+        }
+    }
+    Ok((totals, child_counts))
+}
+
+/// Readable subdirectories of every directory, each group sorted by name, in one array.
+struct Children {
+    /// Start of each directory's group in `ids`, then the end of the last group.
+    offsets: Vec<u32>,
+    ids: Vec<NodeId>,
+}
+
+impl Children {
+    /// Groups `dirs` by parent. `child_counts` comes from `sum_into_parents`, which counts
+    /// the same readable directories, so every group fits its slice exactly.
+    fn group(dirs: &[WalkedDir], child_counts: &[u32]) -> Self {
+        let mut offsets = Vec::with_capacity(child_counts.len() + 1);
+        let mut offset: u32 = 0;
+        for count in child_counts {
+            offsets.push(offset);
+            offset += count;
+        }
+        offsets.push(offset);
+
+        let mut next = offsets.clone();
+        let mut ids = vec![0 as NodeId; offset as usize];
+        for (id, dir) in dirs.iter().enumerate().skip(1) {
+            if dir.own_size.is_some() {
+                let slot = &mut next[dir.parent as usize];
+                // `build` checked that every id fits a `NodeId`
+                ids[*slot as usize] = id as NodeId;
+                *slot += 1;
+            }
+        }
+
+        let mut children = Self { offsets, ids };
+        for parent in 0..dirs.len() {
+            let range = children.range(parent);
+            children.ids[range].sort_unstable_by(|a, b| {
+                let a = dirs[*a as usize].name.as_encoded_bytes();
+                a.cmp(dirs[*b as usize].name.as_encoded_bytes())
+            });
+        }
+        children
+    }
+
+    fn range(&self, id: usize) -> std::ops::Range<usize> {
+        self.offsets[id] as usize..self.offsets[id + 1] as usize
+    }
+
+    /// Returns the ids reachable from the root, breadth-first: the root, then the children
+    /// of each node in turn.
+    fn breadth_first(&self) -> Vec<NodeId> {
+        let mut order: Vec<NodeId> = Vec::with_capacity(self.ids.len() + 1);
+        order.push(0);
+        let mut i = 0;
+        while let Some(&id) = order.get(i) {
+            order.extend_from_slice(&self.ids[self.range(id as usize)]);
+            i += 1;
+        }
+        order
+    }
+}
+
+fn is_sorted_by_name(nodes: &[Node]) -> bool {
+    nodes
+        .windows(2)
+        .all(|pair| pair[0].name.as_encoded_bytes() < pair[1].name.as_encoded_bytes())
+}
+
+fn to_node_id(i: usize) -> Result<NodeId> {
+    NodeId::try_from(i).map_err(|_| anyhow!("more than {} directories", NodeId::MAX))
+}
+
+/// Size trees of all the root directories.
+#[derive(Default)]
+pub(crate) struct SizeIndex {
+    trees: Vec<DirTree>,
+}
+
+impl SizeIndex {
+    pub(super) fn new(trees: Vec<DirTree>) -> Self {
+        Self { trees }
+    }
+
+    pub(super) fn trees(&self) -> &[DirTree] {
+        &self.trees
+    }
+
+    /// Returns the tree and node of the canonical directory `dir`.
+    pub(super) fn find(&self, dir: &Path) -> Option<(&DirTree, NodeId)> {
+        self.trees
+            .iter()
+            .find_map(|tree| Some((tree, tree.find(dir)?)))
+    }
+
+    /// Returns the size of the canonical directory `dir`, `None` for a root.
+    pub(super) fn size(&self, dir: &Path) -> Option<u64> {
+        let (tree, node) = self.find(dir)?;
+        tree.size(node)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.trees.iter().all(|tree| tree.len() == 0)
+    }
+
+    /// Returns the number of directories below the roots.
+    pub(super) fn len(&self) -> usize {
+        self.trees.iter().map(DirTree::len).sum()
+    }
+}
+
+/// Random walks for property tests: each directory's parent, name and own size.
+#[cfg(test)]
+pub(super) mod arbitrary {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Up to `max` directories; a parent always has a lower id, as the walk guarantees.
+    /// `None` sizes are directories that couldn't be read.
+    pub(in crate::directory_listing::sizes) fn walk(
+        max: usize,
+    ) -> impl Strategy<Value = Vec<WalkedDir>> {
+        proptest::collection::vec((any::<prop::sample::Index>(), any::<Option<u16>>()), 0..max)
+            .prop_map(|dirs| {
+                let root = WalkedDir {
+                    parent: 0,
+                    name: Box::default(),
+                    own_size: Some(1),
+                };
+                std::iter::once(root)
+                    .chain(dirs.into_iter().enumerate().map(|(i, (parent, size))| {
+                        WalkedDir {
+                            parent: parent.index(i + 1) as NodeId,
+                            // Names are unique, like entries of one directory
+                            name: OsStr::new(&format!("d{}", i + 1)).into(),
+                            own_size: size.map(u64::from),
+                        }
+                    }))
+                    .collect()
+            })
+    }
+
+    /// Returns the path of `id` below `root` and its expected size, `None` when it or an
+    /// ancestor couldn't be read, computed independently from `build`.
+    pub(in crate::directory_listing::sizes) fn expected(
+        root: &Path,
+        dirs: &[WalkedDir],
+        id: usize,
+    ) -> Option<(PathBuf, u64)> {
+        let mut names = Vec::new();
+        let mut at = id;
+        while at != 0 {
+            dirs[at].own_size?;
+            names.push(&dirs[at].name);
+            at = dirs[at].parent as usize;
+        }
+        let path = names
+            .iter()
+            .rev()
+            .fold(root.to_path_buf(), |path, name| path.join::<&OsStr>(name));
+        let size = (id..dirs.len())
+            .filter(|&other| is_readable_below(dirs, other, id))
+            .map(|other| dirs[other].own_size.unwrap_or(0))
+            .sum();
+        Some((path, size))
+    }
+
+    fn is_readable_below(dirs: &[WalkedDir], mut id: usize, ancestor: usize) -> bool {
+        loop {
+            if dirs[id].own_size.is_none() {
+                return false;
+            }
+            if id == ancestor {
+                return true;
+            }
+            if id == 0 {
+                return false;
+            }
+            id = dirs[id].parent as usize;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn dir_tree_matches_brute_force_sizes(dirs in arbitrary::walk(200)) {
+            let root = Path::new("/r");
+            let expected: Vec<_> = (1..dirs.len())
+                .map(|id| arbitrary::expected(root, &dirs, id))
+                .collect();
+            let readable = expected.iter().flatten().count();
+            let tree = build(root.to_path_buf(), dirs).unwrap();
+
+            prop_assert_eq!(tree.len(), readable);
+            for (path, size) in expected.into_iter().flatten() {
+                let node = tree.find(&path);
+                prop_assert!(node.is_some(), "{} not found", path.display());
+                prop_assert_eq!(tree.size(node.unwrap()), Some(size));
+            }
+        }
+    }
+
+    fn walked(parent: NodeId, name: &str, own_size: Option<u64>) -> WalkedDir {
+        WalkedDir {
+            parent,
+            name: OsStr::new(name).into(),
+            own_size,
+        }
+    }
+
+    /// `/r` with `b` (`b/x`, `b/y`), `a` and an unreadable `c`, found out of name order.
+    fn sample() -> DirTree {
+        build(
+            PathBuf::from("/r"),
+            vec![
+                walked(0, "", Some(1)),
+                walked(0, "b", Some(10)),
+                walked(0, "a", Some(100)),
+                walked(0, "c", None),
+                walked(1, "y", Some(1000)),
+                walked(1, "x", Some(10000)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dir_tree_totals_children_and_skips_unreadable() {
+        let tree = sample();
+        assert_eq!(
+            tree.size(tree.find(Path::new("/r/b")).unwrap()),
+            Some(11010)
+        );
+        assert_eq!(tree.size(tree.find(Path::new("/r/a")).unwrap()), Some(100));
+        assert_eq!(
+            tree.size(tree.find(Path::new("/r/b/x")).unwrap()),
+            Some(10000)
+        );
+        assert_eq!(tree.find(Path::new("/r/c")), None);
+        assert_eq!(tree.len(), 4);
+    }
+
+    #[test]
+    fn dir_tree_root_size_is_hidden() {
+        let tree = sample();
+        assert_eq!(tree.find(Path::new("/r")), Some(0));
+        assert_eq!(tree.size(0), None);
+        assert_eq!(tree.nodes()[0].size, 11111);
+    }
+
+    #[test]
+    fn dir_tree_find_outside_or_missing_is_none() {
+        let tree = sample();
+        assert_eq!(tree.find(Path::new("/other/b")), None);
+        assert_eq!(tree.find(Path::new("/r/b/z")), None);
+        assert_eq!(tree.find(Path::new("/r/b/../a")), None);
+    }
+
+    #[test]
+    fn dir_tree_nodes_are_breadth_first_and_sorted() {
+        let tree = sample();
+        let names: Vec<_> = tree
+            .nodes()
+            .iter()
+            .map(|node| node.name.to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["", "a", "b", "x", "y"]);
+    }
+
+    #[test]
+    fn dir_tree_child_found_before_parent_fails() {
+        let dirs = vec![
+            walked(0, "", Some(0)),
+            walked(2, "a", Some(0)),
+            walked(0, "b", Some(0)),
+        ];
+        assert!(build(PathBuf::from("/r"), dirs).is_err());
+    }
+
+    fn node(name: &str, child_count: u32) -> Node {
+        Node {
+            name: OsStr::new(name).into(),
+            size: 0,
+            first_child: 0,
+            child_count,
+        }
+    }
+
+    #[test]
+    fn dir_tree_from_breadth_first_round_trips() {
+        let tree = sample();
+        let nodes = tree
+            .nodes()
+            .iter()
+            .map(|n| Node {
+                name: n.name.clone(),
+                size: n.size,
+                first_child: 0,
+                child_count: n.child_count,
+            })
+            .collect();
+        let rebuilt = DirTree::from_breadth_first(PathBuf::from("/r"), nodes).unwrap();
+        let b = rebuilt.find(Path::new("/r/b/y")).unwrap();
+        assert_eq!(rebuilt.size(b), Some(1000));
+    }
+
+    #[test]
+    fn dir_tree_from_breadth_first_rejects_invalid_shapes() {
+        let root = || PathBuf::from("/r");
+        assert!(DirTree::from_breadth_first(root(), vec![]).is_err());
+        // Unsorted siblings
+        let nodes = vec![node("", 2), node("b", 0), node("a", 0)];
+        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        // Duplicate siblings
+        let nodes = vec![node("", 2), node("a", 0), node("a", 0)];
+        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        // More children than nodes
+        let nodes = vec![node("", 3), node("a", 0)];
+        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        // A node without a parent
+        let nodes = vec![node("", 1), node("a", 0), node("b", 0)];
+        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        // A child pointing back at its parent
+        let nodes = vec![node("", 1), node("a", 1)];
+        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+    }
+}

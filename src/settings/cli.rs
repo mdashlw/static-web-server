@@ -487,8 +487,9 @@ pub struct General {
     /// On startup, a background worker loads the file and then computes the sizes of all
     /// directories under the root and virtual host roots (the roots themselves excluded),
     /// replacing the file when done. Until the first computation ends, directories without a
-    /// cached size show none. Sizes are not updated while the server runs. The file's directory
-    /// must exist. Requires `--directory-listing`. Default unset (disabled).
+    /// cached size show none. Sizes are not updated while the server runs. A symlink to a
+    /// directory adds nothing to its parent's size and shows the size of its target. The
+    /// file's directory must exist. Requires `--directory-listing`. Default unset (disabled).
     pub directory_listing_size_cache: Option<PathBuf>,
 
     #[cfg(feature = "directory-listing-download")]

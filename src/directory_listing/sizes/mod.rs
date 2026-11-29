@@ -7,13 +7,14 @@
 //!
 //! A background worker computes the sizes once on startup and saves them to a binary cache
 //! file. The next start loads that file first, so listings show sizes before the walk ends.
-//! Sizes are keyed by canonical directory path, so a directory reached through a symlink
-//! shares the size of its target. The served root directories themselves are never stored.
+//! Sizes are kept in one compact tree per root and looked up by canonical path, so a symlink
+//! to a directory shows the size of its target. The root directories' own sizes are never
+//! exposed.
 
 mod file;
+mod tree;
 mod walk;
 
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -22,83 +23,109 @@ use std::time::Instant;
 use crate::handler_opts::RequestHandlerOpts;
 use crate::{Context, Result};
 
-/// Directory sizes in bytes by canonical directory path.
-pub(crate) type SizeMap = HashMap<PathBuf, u64>;
+use tree::{NodeId, SizeIndex};
 
 /// Options that decide which entries count towards a directory size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirSizesOpts {
     /// Count hidden files and directories (dotfiles).
     pub include_hidden: bool,
-    /// Count the targets of symlinks that resolve inside the root directory.
+    /// Count the files that symlinks inside the root directory point to.
     pub follow_symlinks: bool,
 }
 
 /// Recursive directory sizes shared by the directory listings.
 ///
-/// The size of a directory is the sum of the lengths of the regular files below it, counting
-/// the entries a listing would show under the same `DirSizesOpts`.
+/// The size of a directory is the sum of the lengths of the regular files below it that a
+/// listing would show under the same `DirSizesOpts`. A symlink to a directory adds nothing:
+/// its target is counted once, where it is.
 #[derive(Default)]
 pub struct DirSizes {
-    sizes: RwLock<Arc<SizeMap>>,
+    index: RwLock<Arc<SizeIndex>>,
 }
 
 impl DirSizes {
     /// Computes the sizes of the directories below each of `roots`, without the roots.
     ///
-    /// Each root must be canonical. It walks the whole tree on the calling thread.
-    pub fn compute(roots: &[PathBuf], opts: DirSizesOpts) -> Self {
+    /// Each root must be canonical. It walks the whole tree before returning. Fails only when
+    /// a root has more than `u32::MAX` directories.
+    pub fn compute(roots: &[PathBuf], opts: DirSizesOpts) -> Result<Self> {
         let sizes = Self::default();
-        sizes.replace(Arc::new(walk::compute(roots, opts)));
-        sizes
+        sizes.replace(Arc::new(SizeIndex::new(walk::compute(roots, opts)?)));
+        Ok(sizes)
     }
 
-    /// Returns the size of the directory at the canonical path `dir`, `None` when unknown.
+    /// Returns the size of the directory at the canonical path `dir`, `None` when unknown
+    /// or a root.
     pub fn get(&self, dir: &Path) -> Option<u64> {
-        self.snapshot().get(dir).copied()
+        self.snapshot().size(dir)
     }
 
     /// Returns the sizes known now, unaffected by a later `replace`.
-    pub(crate) fn snapshot(&self) -> Arc<SizeMap> {
-        Arc::clone(&self.sizes.read().unwrap_or_else(PoisonError::into_inner))
+    fn snapshot(&self) -> Arc<SizeIndex> {
+        Arc::clone(&self.index.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn replace(&self, sizes: Arc<SizeMap>) {
-        *self.sizes.write().unwrap_or_else(PoisonError::into_inner) = sizes;
+    fn replace(&self, index: Arc<SizeIndex>) {
+        *self.index.write().unwrap_or_else(PoisonError::into_inner) = index;
     }
 }
 
 /// Sizes of the subdirectories of one listed directory.
 pub(crate) struct ListingSizes {
-    sizes: Arc<SizeMap>,
-    dir: PathBuf,
+    index: Arc<SizeIndex>,
+    tree: usize,
+    node: NodeId,
 }
 
 impl ListingSizes {
-    /// Resolves the listed directory `dir`, `None` when no size is known or it can't be resolved.
+    /// Finds the listed directory `dir`, `None` when no size is known below it.
     pub(crate) fn new(dir_sizes: Option<&DirSizes>, dir: &Path) -> Option<Self> {
-        let sizes = dir_sizes?.snapshot();
-        if sizes.is_empty() {
+        let index = dir_sizes?.snapshot();
+        if index.is_empty() {
             return None;
         }
-        // Keys are canonical: resolve the listed directory once, not every entry
-        match dir.canonicalize() {
-            Ok(dir) => Some(Self { sizes, dir }),
-            Err(err) => {
-                tracing::debug!("unable to resolve listed directory {:?}: {:?}", dir, err);
-                None
-            }
-        }
+        let (tree, node) = match find_in(&index, dir) {
+            Some(found) => found,
+            None => find_in(&index, &resolve_listed_dir(dir)?)?,
+        };
+        Some(Self { index, tree, node })
     }
 
     /// Returns the size of the subdirectory `name`, which must not be a symlink.
     pub(crate) fn of_child(&self, name: &OsStr) -> Option<u64> {
-        self.sizes.get(&self.dir.join(name)).copied()
+        let tree = self.index.trees().get(self.tree)?;
+        tree.size(tree.child(self.node, name)?)
     }
 
     /// Returns the size of the directory at the canonical path `dir`.
     pub(crate) fn of(&self, dir: &Path) -> Option<u64> {
-        self.sizes.get(dir).copied()
+        self.index.size(dir)
+    }
+}
+
+/// Returns the tree and node of `dir` in `index`, matching the path as written.
+///
+/// The root directory is canonical and, without `--follow-symlinks`, the security checks
+/// refuse paths through a symlink, so a listed directory is usually found as written.
+fn find_in(index: &SizeIndex, dir: &Path) -> Option<(usize, NodeId)> {
+    index
+        .trees()
+        .iter()
+        .enumerate()
+        .find_map(|(i, tree)| Some((i, tree.find(dir)?)))
+}
+
+/// Resolves a listed directory not found as written: reached through a symlink, under a
+/// root resolved at request time, or created after the walk.
+#[cold]
+fn resolve_listed_dir(dir: &Path) -> Option<PathBuf> {
+    match dir.canonicalize() {
+        Ok(dir) => Some(dir),
+        Err(err) => {
+            tracing::debug!("unable to resolve listed directory {:?}: {:?}", dir, err);
+            None
+        }
     }
 }
 
@@ -171,7 +198,8 @@ pub fn init(cache_file: Option<&Path>, handler_opts: &mut RequestHandlerOpts) ->
     Ok(())
 }
 
-/// Returns the canonical root directory and virtual host roots, sorted and without duplicates.
+/// Returns the canonical root directory and virtual host roots, sorted, without duplicates
+/// or roots nested in another root.
 fn served_roots(handler_opts: &RequestHandlerOpts) -> Result<Vec<PathBuf>> {
     let vhosts = handler_opts
         .advanced_opts
@@ -189,10 +217,15 @@ fn served_roots(handler_opts: &RequestHandlerOpts) -> Result<Vec<PathBuf>> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // A root sorts before the roots nested in it, which its walk then covers
+    // A root sorts right before the roots nested in it, which its walk covers
     roots.sort();
-    roots.dedup();
-    Ok(roots)
+    let mut outer: Vec<PathBuf> = Vec::with_capacity(roots.len());
+    for root in roots {
+        if !outer.iter().any(|outer| root.starts_with(outer)) {
+            outer.push(root);
+        }
+    }
+    Ok(outer)
 }
 
 /// Background job that loads the cache file, computes the sizes, and saves them.
@@ -227,8 +260,18 @@ impl Worker {
             ),
         }
 
+        tracing::info!(
+            "directory sizes: walking {} root directories",
+            self.roots.len()
+        );
         let start = Instant::now();
-        let computed = Arc::new(walk::compute(&self.roots, self.opts));
+        let computed = match walk::compute(&self.roots, self.opts) {
+            Ok(trees) => Arc::new(SizeIndex::new(trees)),
+            Err(err) => {
+                tracing::error!("unable to compute directory sizes: {:#}", err);
+                return;
+            }
+        };
         tracing::info!(
             "directory sizes computed in {:?}: {} directories",
             start.elapsed(),
@@ -299,7 +342,37 @@ mod tests {
             },
         };
         let saved = file::read(&cache_file, &key).unwrap().expect("cache saved");
-        assert_eq!(saved, *sizes.snapshot());
+        assert_eq!(saved.size(&a), Some(64));
+        assert_eq!(saved.size(&a.join("b")), Some(64));
+        assert_eq!(saved.len(), 2);
+    }
+
+    /// Sizes for `root`, which is not on disk: `a` (7 bytes) holding `b` (7 bytes).
+    fn sizes_of_missing_root(root: &Path) -> DirSizes {
+        let walked = |parent, name: &str, own_size| tree::WalkedDir {
+            parent,
+            name: OsStr::new(name).into(),
+            own_size: Some(own_size),
+        };
+        let tree = tree::build(
+            root.to_path_buf(),
+            vec![walked(0, "", 0), walked(0, "a", 0), walked(1, "b", 7)],
+        )
+        .unwrap();
+        let sizes = DirSizes::default();
+        sizes.replace(Arc::new(SizeIndex::new(vec![tree])));
+        sizes
+    }
+
+    #[test]
+    fn dir_sizes_listing_lookup_does_not_resolve_known_dirs() {
+        // A lookup that resolved the path on disk would miss here
+        let root = PathBuf::from("/sws-dir-sizes-test-missing-root");
+        let sizes = sizes_of_missing_root(&root);
+        let listing = ListingSizes::new(Some(&sizes), &root.join("a"));
+        let listing = listing.expect("known directory is found without touching the disk");
+        assert_eq!(listing.of_child(OsStr::new("b")), Some(7));
+        assert_eq!(listing.of_child(OsStr::new("c")), None);
     }
 
     #[test]
@@ -340,6 +413,38 @@ mod tests {
             assert!(format!("{err:#}").contains("is not a file path"), "{err:#}");
             assert!(opts.dir_listing_sizes.is_none());
         }
+    }
+
+    #[test]
+    fn dir_sizes_served_roots_drop_nested_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("www");
+        let nested = root.join("docs");
+        let sibling = tmp.path().join("www-other");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        let vhost = |root: &Path| crate::settings::VirtualHosts {
+            host: crate::url_rules::RuleHost::parse("example.com").unwrap(),
+            name: "example.com".into(),
+            root: root.to_path_buf(),
+        };
+        let opts = RequestHandlerOpts {
+            advanced_opts: Some(crate::settings::Advanced {
+                virtual_hosts: Some(vec![vhost(&nested), vhost(&sibling)]),
+                ..Default::default()
+            }),
+            ..handler_opts(&root)
+        };
+
+        let roots = served_roots(&opts).unwrap();
+        assert_eq!(
+            roots,
+            [
+                root.canonicalize().unwrap(),
+                sibling.canonicalize().unwrap()
+            ]
+        );
     }
 
     #[test]

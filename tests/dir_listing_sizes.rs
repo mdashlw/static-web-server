@@ -45,7 +45,7 @@ mod tests {
     }
 
     fn compute(root: &Path) -> DirSizes {
-        DirSizes::compute(&[root.canonicalize().unwrap()], OPTS)
+        DirSizes::compute(&[root.canonicalize().unwrap()], OPTS).unwrap()
     }
 
     async fn listing(
@@ -55,8 +55,22 @@ mod tests {
         format: &DirListFmt,
         sizes: Option<&DirSizes>,
     ) -> String {
+        let resp =
+            listing_response(&Method::GET, base_path, uri_path, format, sizes, uri_query).await;
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    async fn listing_response(
+        method: &Method,
+        base_path: &PathBuf,
+        uri_path: &str,
+        format: &DirListFmt,
+        sizes: Option<&DirSizes>,
+        uri_query: Option<&str>,
+    ) -> http::Response<static_web_server::body::Body> {
         let result = static_files::handle(&HandleOpts {
-            method: &Method::GET,
+            method,
             headers: &HeaderMap::new(),
             base_path,
             uri_path,
@@ -80,8 +94,7 @@ mod tests {
         .await
         .expect("listing should succeed");
         assert_eq!(result.resp.status(), 200);
-        let body = result.resp.into_body().collect().await.unwrap().to_bytes();
-        String::from_utf8(body.to_vec()).unwrap()
+        result.resp
     }
 
     async fn json_listing(
@@ -166,6 +179,38 @@ mod tests {
 
         let entries = json_listing(&base_path, "/", None, Some(&sizes)).await;
         assert_eq!(entry(&entries, "docs"), Some(1536));
+    }
+
+    #[tokio::test]
+    async fn dir_listing_sizes_head_matches_get_length() {
+        let tmp = fixture_root();
+        let base_path = tmp.path().to_path_buf();
+        let sizes = compute(&base_path);
+
+        for format in [DirListFmt::Html, DirListFmt::Json] {
+            let get = listing(&base_path, "/", None, &format, Some(&sizes)).await;
+            let head =
+                listing_response(&Method::HEAD, &base_path, "/", &format, Some(&sizes), None).await;
+            assert_eq!(head.headers()["content-length"], get.len().to_string());
+            let body = head.into_body().collect().await.unwrap().to_bytes();
+            assert!(body.is_empty(), "HEAD must have no body");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dir_listing_sizes_inside_symlinked_dir() {
+        let tmp = fixture_root();
+        write(&tmp.path().join("docs/api/v2/spec.txt"), 64);
+        std::os::unix::fs::symlink(tmp.path().join("docs"), tmp.path().join("docs-link")).unwrap();
+        let base_path = tmp.path().canonicalize().unwrap();
+        let sizes = compute(&base_path);
+
+        // The listed directory is reached through the link, so it is found by its target
+        let entries = json_listing(&base_path, "/docs-link/", None, Some(&sizes)).await;
+        assert_eq!(entry(&entries, "api"), Some(576));
+        let entries = json_listing(&base_path, "/docs-link/api/", None, Some(&sizes)).await;
+        assert_eq!(entry(&entries, "v2"), Some(64));
     }
 
     #[cfg(unix)]
