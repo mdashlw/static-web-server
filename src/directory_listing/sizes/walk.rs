@@ -38,51 +38,42 @@ pub(super) fn compute(roots: &[PathBuf], opts: DirSizesOpts) -> Result<Vec<DirTr
 }
 
 fn walk_root(root: &Path, opts: DirSizesOpts, workers: usize) -> Result<DirTree> {
-    let walk = Walk {
-        root,
-        opts,
-        queue: Mutex::new(Queue {
-            jobs: vec![Job {
-                id: 0,
-                dir: root.to_path_buf(),
-            }],
-            pending: 1,
-        }),
-        ready: Condvar::new(),
-        next_id: AtomicUsize::new(1),
-        too_many: AtomicBool::new(false),
-    };
+    run(Walk::new(root, opts), workers)
+}
 
+fn run(walk: Walk<'_>, workers: usize) -> Result<DirTree> {
+    let root = walk.root;
+    // Every worker runs on a thread of its own, so a panic in any of them is a failed join
     let found = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers - 1);
-        for i in 1..workers {
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("sws-dir-sizes-{i}"))
                 .spawn_scoped(scope, || walk.work());
             match spawned {
                 Ok(handle) => handles.push(handle),
+                Err(err) if i == 0 => {
+                    return Err(anyhow!(err).context("unable to start a directory sizes worker"));
+                }
                 Err(err) => {
                     tracing::warn!("directory sizes: walking with {i} threads: {:?}", err);
                     break;
                 }
             }
         }
-        let mut found = vec![walk.work()];
+        let mut found = Vec::with_capacity(handles.len());
         for handle in handles {
             // A worker that panicked lost the directories it found, so no tree is right
             let Ok(dirs) = handle.join() else {
-                return None;
+                bail!(
+                    "a directory sizes worker panicked while walking {}",
+                    root.display()
+                );
             };
             found.push(dirs);
         }
-        Some(found)
-    });
-    let Some(found) = found else {
-        bail!(
-            "a directory sizes worker panicked while walking {}",
-            root.display()
-        );
-    };
+        Ok(found)
+    })?;
 
     if walk.too_many.load(Ordering::Relaxed) {
         bail!(
@@ -144,6 +135,25 @@ struct DirContents {
     subdirs: Vec<Box<OsStr>>,
 }
 
+/// Finishes a job when dropped, so a worker that panics mid-directory still releases it and
+/// the other workers stop instead of waiting for it forever.
+///
+/// A worker never holds the queue lock while a guard is alive: `next_job` runs before the
+/// guard exists and `finish_job` only from its `drop`. Otherwise the drop would deadlock.
+struct JobGuard<'w, 'a> {
+    walk: &'w Walk<'a>,
+    jobs: Vec<Job>,
+}
+
+impl Drop for JobGuard<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.walk.failed.store(true, Ordering::Relaxed);
+        }
+        self.walk.finish_job(std::mem::take(&mut self.jobs));
+    }
+}
+
 struct Walk<'a> {
     root: &'a Path,
     opts: DirSizesOpts,
@@ -151,20 +161,50 @@ struct Walk<'a> {
     ready: Condvar,
     next_id: AtomicUsize,
     too_many: AtomicBool,
+    /// Set by a worker that panicked, so the others stop instead of waiting for its job.
+    failed: AtomicBool,
+    /// Test hook: panic while reading the directory that holds an entry of this name.
+    #[cfg(test)]
+    panic_on: Option<&'static OsStr>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(root: &'a Path, opts: DirSizesOpts) -> Self {
+        Self {
+            root,
+            opts,
+            queue: Mutex::new(Queue {
+                jobs: vec![Job {
+                    id: 0,
+                    dir: root.to_path_buf(),
+                }],
+                pending: 1,
+            }),
+            ready: Condvar::new(),
+            next_id: AtomicUsize::new(1),
+            too_many: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_on: None,
+        }
+    }
 }
 
 impl Walk<'_> {
     fn work(&self) -> Found {
         let mut found = Found::default();
         while let Some(job) = self.next_job() {
-            let mut jobs = Vec::new();
+            let mut guard = JobGuard {
+                walk: self,
+                jobs: Vec::new(),
+            };
             if let Some(contents) = self.read(&job.dir) {
                 found.sizes.push((job.id, contents.files_size));
                 for name in contents.subdirs {
                     let Some(id) = self.new_id() else {
                         break;
                     };
-                    jobs.push(Job {
+                    guard.jobs.push(Job {
                         id,
                         dir: job.dir.join(&*name),
                     });
@@ -177,20 +217,20 @@ impl Walk<'_> {
                     ));
                 }
             }
-            self.finish_job(jobs);
         }
         found
     }
 
-    /// Waits for a queued directory, `None` once every directory was read.
+    /// Waits for a queued directory, `None` once every directory was read or a worker
+    /// panicked.
     fn next_job(&self) -> Option<Job> {
         let mut queue = self.lock();
         loop {
+            if self.failed.load(Ordering::Relaxed) || queue.pending == 0 {
+                return None;
+            }
             if let Some(job) = queue.jobs.pop() {
                 return Some(job);
-            }
-            if queue.pending == 0 {
-                return None;
             }
             queue = self
                 .ready
@@ -203,7 +243,7 @@ impl Walk<'_> {
         let mut queue = self.lock();
         // `pending` counts the job just read until here, so it is at least 1
         queue.pending = queue.pending - 1 + jobs.len();
-        let wake = !jobs.is_empty() || queue.pending == 0;
+        let wake = !jobs.is_empty() || queue.pending == 0 || self.failed.load(Ordering::Relaxed);
         queue.jobs.extend(jobs);
         drop(queue);
         if wake {
@@ -248,6 +288,7 @@ impl Walk<'_> {
 
     fn visit(&self, entry: &DirEntry, contents: &mut DirContents) {
         let name = entry.file_name();
+        self.panic_hook(&name);
         if !self.opts.include_hidden && name.as_encoded_bytes().first() == Some(&b'.') {
             return;
         }
@@ -272,6 +313,17 @@ impl Walk<'_> {
             contents.files_size = contents.files_size.saturating_add(len);
         }
     }
+
+    #[cfg(test)]
+    fn panic_hook(&self, name: &OsStr) {
+        if self.panic_on == Some(name) {
+            panic!("directory sizes test hook: {name:?}");
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn panic_hook(&self, _name: &OsStr) {}
 
     /// Returns the length of the file a symlink points to inside the root, as a listing
     /// shows it, or `0` for anything else.
@@ -381,6 +433,30 @@ mod tests {
                 .flat_map(|i| (0..20).map(move |j| (i + j) as u64))
                 .sum::<u64>()
         );
+    }
+
+    #[test]
+    fn dir_sizes_worker_panic_fails_the_walk_instead_of_hanging() {
+        let (tmp, root) = tree();
+        for i in 0..20 {
+            fs::create_dir_all(root.join(format!("many/d{i}"))).unwrap();
+        }
+        let (send, recv) = std::sync::mpsc::channel();
+        // A hung walk would block the test forever, so wait for it from here
+        std::thread::spawn(move || {
+            let walk = Walk {
+                panic_on: Some(OsStr::new("b")),
+                ..Walk::new(&root, OPTS)
+            };
+            let failed = run(walk, 4).is_err();
+            let _ = send.send(failed);
+        });
+
+        let failed = recv
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the walk must end after a worker panics");
+        assert!(failed, "a walk that lost a worker must fail");
+        drop(tmp);
     }
 
     #[cfg(unix)]
