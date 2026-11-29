@@ -138,4 +138,4 @@ jobs:
           context: .
           platforms: ${{ matrix.arch }}
           file: ./docker/devel/Dockerfile.${{ matrix.kind }}
-          tags: ghcr.io/static-web-server/static-web-server:${{ matrix.tag }}
+          tags: ghcr.io/${{ github.repository }}:${{ matrix.tag }}
