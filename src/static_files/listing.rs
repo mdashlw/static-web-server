@@ -52,6 +52,7 @@ pub(super) fn try_listing(
         filepath: file_path,
         dir_listing_order: opts.dir_listing_order,
         dir_listing_format: opts.dir_listing_format,
+        dir_listing_sizes: opts.dir_listing_sizes,
         accept: opts.headers.typed_get::<Accept>().as_ref(),
         include_hidden: opts.include_hidden,
         follow_symlinks: opts.follow_symlinks,

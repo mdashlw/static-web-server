@@ -67,6 +67,8 @@ impl RequestHandler {
         let dir_listing_order = self.opts.dir_listing_order;
         #[cfg(feature = "directory-listing")]
         let dir_listing_format = &self.opts.dir_listing_format;
+        #[cfg(feature = "directory-listing")]
+        let dir_listing_sizes = self.opts.dir_listing_sizes.as_deref();
         #[cfg(feature = "directory-listing-download")]
         let dir_listing_download = &self.opts.dir_listing_download;
         let redirect_trailing_slash = self.opts.redirect_trailing_slash;
@@ -197,6 +199,8 @@ impl RequestHandler {
                     dir_listing_order,
                     #[cfg(feature = "directory-listing")]
                     dir_listing_format,
+                    #[cfg(feature = "directory-listing")]
+                    dir_listing_sizes,
                     #[cfg(feature = "directory-listing-download")]
                     dir_listing_download,
                     redirect_trailing_slash,

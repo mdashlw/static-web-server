@@ -397,6 +397,10 @@ pub struct General {
     #[cfg(feature = "directory-listing")]
     #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing")))]
     pub directory_listing_format: Option<DirListFmt>,
+    /// Directory listing size cache file feature.
+    #[cfg(feature = "directory-listing")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing")))]
+    pub directory_listing_size_cache: Option<PathBuf>,
 
     /// Directory listing download feature.
     #[cfg(feature = "directory-listing-download")]

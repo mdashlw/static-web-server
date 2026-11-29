@@ -94,6 +94,35 @@ mod tests {
         assert_eq!(settings.general.max_connections, 64);
     }
 
+    #[cfg(feature = "directory-listing")]
+    #[test]
+    fn toml_directory_listing_size_cache_overrides_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("sws.toml");
+        std::fs::write(
+            &config,
+            "[general]\ndirectory-listing-size-cache = \"./from-toml.bin\"\n",
+        )
+        .unwrap();
+
+        let args = [
+            "static-web-server",
+            "--config-file",
+            config.to_str().unwrap(),
+            "--directory-listing-size-cache",
+            "./from-cli.bin",
+        ];
+        let settings = static_web_server::Settings::get_unparsed(false, &args).unwrap();
+        assert_eq!(
+            settings.general.directory_listing_size_cache.as_deref(),
+            Some(Path::new("./from-toml.bin"))
+        );
+
+        let args = ["static-web-server", "--config-file", "missing.toml"];
+        let settings = static_web_server::Settings::get_unparsed(false, &args).unwrap();
+        assert_eq!(settings.general.directory_listing_size_cache, None);
+    }
+
     fn settings_from_toml(toml: &str) -> static_web_server::Result<static_web_server::Settings> {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("sws.toml");

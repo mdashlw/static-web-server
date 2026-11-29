@@ -17,7 +17,7 @@ use crate::settings::{Redirects, Rewrites};
 use crate::mem_cache::cache::MemCacheOpts;
 
 #[cfg(feature = "directory-listing")]
-use crate::directory_listing::DirListFmt;
+use crate::directory_listing::{DirListFmt, DirSizes};
 
 #[cfg(feature = "directory-listing-download")]
 use crate::directory_listing::download::DirDownloadFmt;
@@ -57,6 +57,10 @@ pub struct HandleOpts<'a> {
     #[cfg(feature = "directory-listing")]
     #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing")))]
     pub dir_listing_format: &'a DirListFmt,
+    /// Recursive directory sizes shown in directory listings, `None` to show no directory size.
+    #[cfg(feature = "directory-listing")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing")))]
+    pub dir_listing_sizes: Option<&'a DirSizes>,
     /// Directory listing download feature.
     #[cfg(feature = "directory-listing-download")]
     #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing-download")))]

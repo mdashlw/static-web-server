@@ -165,6 +165,13 @@ pub(super) fn init(general: &General, advanced: Option<Advanced>) -> Result<Hand
         &mut handler_opts,
     );
 
+    // Directory listing sizes
+    #[cfg(feature = "directory-listing")]
+    directory_listing::sizes::init(
+        general.directory_listing_size_cache.as_deref(),
+        &mut handler_opts,
+    )?;
+
     // Directory listing download
     #[cfg(feature = "directory-listing-download")]
     download::init(&general.directory_listing_download, &mut handler_opts);

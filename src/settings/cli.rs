@@ -476,6 +476,21 @@ pub struct General {
     /// Specify a content format for directory listing entries. Formats supported: "html", "json" or "auto". Default "html".
     pub directory_listing_format: DirListFmt,
 
+    #[cfg(feature = "directory-listing")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing")))]
+    #[arg(
+        long,
+        env = "SERVER_DIRECTORY_LISTING_SIZE_CACHE",
+        value_parser = value_parser_pathbuf,
+    )]
+    /// Show the recursive size of directories in directory listings, cached in this binary file.
+    /// On startup, a background worker loads the file and then computes the sizes of all
+    /// directories under the root and virtual host roots (the roots themselves excluded),
+    /// replacing the file when done. Until the first computation ends, directories without a
+    /// cached size show none. Sizes are not updated while the server runs. The file's directory
+    /// must exist. Requires `--directory-listing`. Default unset (disabled).
+    pub directory_listing_size_cache: Option<PathBuf>,
+
     #[cfg(feature = "directory-listing-download")]
     #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing-download")))]
     #[arg(

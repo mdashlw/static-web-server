@@ -14,6 +14,7 @@ use std::path::Path;
 use crate::body::Body;
 use crate::directory_listing::autoindex::{html_auto_index, json_auto_index};
 use crate::directory_listing::file::{FileEntry, FileType};
+use crate::directory_listing::sizes::{DirSizes, ListingSizes};
 use crate::exts::headers::Accept;
 use crate::exts::http::append_vary_accept;
 use crate::{Context, Result};
@@ -48,6 +49,8 @@ pub struct DirListOpts<'a> {
     pub dir_listing_order: u8,
     /// Directory listing format.
     pub dir_listing_format: &'a DirListFmt,
+    /// Recursive directory sizes, `None` to show no directory size.
+    pub dir_listing_sizes: Option<&'a DirSizes>,
     /// Request `Accept` header used to negotiate the listing format when
     /// `dir_listing_format` is `DirListFmt::Auto`.
     pub(crate) accept: Option<&'a Accept>,
@@ -63,12 +66,14 @@ pub struct DirListOpts<'a> {
 /// Defines read directory entries.
 pub(crate) struct DirEntryOpts<'a> {
     pub(crate) root_path: &'a Path,
+    pub(crate) dir_path: &'a Path,
     pub(crate) dir_reader: std::fs::ReadDir,
     pub(crate) base_path: &'a str,
     pub(crate) uri_query: Option<&'a str>,
     pub(crate) is_head: bool,
     pub(crate) order_code: u8,
     pub(crate) content_format: &'a DirListFmt,
+    pub(crate) sizes: Option<&'a DirSizes>,
     pub(crate) accept: Option<&'a Accept>,
     pub(crate) include_hidden: bool,
     pub(crate) follow_symlinks: bool,
@@ -88,6 +93,7 @@ pub(crate) fn read_dir_entries(mut opt: DirEntryOpts<'_>) -> Result<Response<Bod
     let mut root_path_abs: Option<std::path::PathBuf> = None;
     let (entries_hint, _) = opt.dir_reader.size_hint();
     let mut file_entries: Vec<FileEntry> = Vec::with_capacity(entries_hint);
+    let dir_sizes = ListingSizes::new(opt.sizes, opt.dir_path);
 
     for dir_entry in opt.dir_reader {
         let dir_entry = dir_entry.with_context(|| "unable to read directory entry")?;
@@ -111,7 +117,8 @@ pub(crate) fn read_dir_entries(mut opt: DirEntryOpts<'_>) -> Result<Response<Bod
 
         let (r#type, size) = if meta.is_dir() {
             dirs_count += 1;
-            (FileType::Directory, None)
+            let size = dir_sizes.as_ref().and_then(|sizes| sizes.of_child(&name));
+            (FileType::Directory, size)
         } else if meta.is_file() {
             files_count += 1;
             (FileType::File, Some(meta.len()))
@@ -155,7 +162,8 @@ pub(crate) fn read_dir_entries(mut opt: DirEntryOpts<'_>) -> Result<Response<Bod
             };
             if symlink_meta.is_dir() {
                 dirs_count += 1;
-                (FileType::Directory, None)
+                let size = dir_sizes.as_ref().and_then(|sizes| sizes.of(&symlink_path));
+                (FileType::Directory, size)
             } else {
                 files_count += 1;
                 (FileType::File, Some(symlink_meta.len()))

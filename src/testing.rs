@@ -83,6 +83,9 @@ pub mod fixtures {
             dir_listing_order: general.directory_listing_order,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: general.directory_listing_format,
+            // Computing sizes starts a worker thread; tests set `dir_listing_sizes` explicitly
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: general.directory_listing_download,
             // TODO: add support or `cors` when required

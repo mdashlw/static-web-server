@@ -33,12 +33,14 @@ pub fn auto_index(opts: DirListOpts<'_>) -> Result<Response<Body>, StatusCode> {
         Ok(dir_reader) => {
             let dir_opts = DirEntryOpts {
                 root_path: opts.root_path,
+                dir_path: parent,
                 dir_reader,
                 base_path: opts.current_path,
                 uri_query: opts.uri_query,
                 is_head: opts.method.is_head(),
                 order_code: opts.dir_listing_order,
                 content_format: opts.dir_listing_format,
+                sizes: opts.dir_listing_sizes,
                 accept: opts.accept,
                 include_hidden: opts.include_hidden,
                 follow_symlinks: opts.follow_symlinks,

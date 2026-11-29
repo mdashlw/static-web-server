@@ -71,6 +71,8 @@ mod tests {
             dir_listing_order: 6,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: &DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: &[],
             redirect_trailing_slash: true,
@@ -124,6 +126,8 @@ mod tests {
             dir_listing_order: 6,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: &DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: &[],
             redirect_trailing_slash: true,
@@ -178,6 +182,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -216,6 +222,8 @@ mod tests {
             dir_listing_order: 0,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: &DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: &[],
             redirect_trailing_slash: true,
@@ -259,6 +267,8 @@ mod tests {
             dir_listing_order: 0,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: &DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: &[],
             redirect_trailing_slash: true,
@@ -299,6 +309,8 @@ mod tests {
                 dir_listing_order: 0,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -334,6 +346,8 @@ mod tests {
             dir_listing_order: 0,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: &DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: &[],
             redirect_trailing_slash: false,
@@ -378,6 +392,8 @@ mod tests {
                     dir_listing_order: 6,
                     #[cfg(feature = "directory-listing")]
                     dir_listing_format: &DirListFmt::Html,
+                    #[cfg(feature = "directory-listing")]
+                    dir_listing_sizes: None,
                     #[cfg(feature = "directory-listing-download")]
                     dir_listing_download: &[],
                     redirect_trailing_slash: true,
@@ -440,6 +456,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -481,6 +499,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -524,6 +544,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -568,6 +590,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -618,6 +642,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -666,6 +692,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -709,6 +737,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -751,6 +781,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -804,6 +836,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -848,6 +882,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -940,6 +976,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1017,6 +1055,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1076,6 +1116,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1135,6 +1177,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1195,6 +1239,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1244,6 +1290,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1306,6 +1354,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1365,6 +1415,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1424,6 +1476,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1486,6 +1540,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1538,6 +1594,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1586,6 +1644,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1652,6 +1712,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1710,6 +1772,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1752,6 +1816,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1810,6 +1876,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1856,6 +1924,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1907,6 +1977,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1945,6 +2017,8 @@ mod tests {
                 dir_listing_order: 6,
                 #[cfg(feature = "directory-listing")]
                 dir_listing_format: &DirListFmt::Html,
+                #[cfg(feature = "directory-listing")]
+                dir_listing_sizes: None,
                 #[cfg(feature = "directory-listing-download")]
                 dir_listing_download: &[],
                 redirect_trailing_slash: true,
@@ -1993,6 +2067,8 @@ mod tests {
                     dir_listing_order: 6,
                     #[cfg(feature = "directory-listing")]
                     dir_listing_format: &DirListFmt::Html,
+                    #[cfg(feature = "directory-listing")]
+                    dir_listing_sizes: None,
                     #[cfg(feature = "directory-listing-download")]
                     dir_listing_download: &[],
                     redirect_trailing_slash: true,
@@ -2042,6 +2118,8 @@ mod tests {
                     dir_listing_order: 6,
                     #[cfg(feature = "directory-listing")]
                     dir_listing_format: &DirListFmt::Html,
+                    #[cfg(feature = "directory-listing")]
+                    dir_listing_sizes: None,
                     #[cfg(feature = "directory-listing-download")]
                     dir_listing_download: &[],
                     redirect_trailing_slash: true,
@@ -2153,6 +2231,8 @@ mod substitute_file_security_tests {
             dir_listing_order: 6,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: &DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: &[],
             redirect_trailing_slash: true,
@@ -2335,6 +2415,8 @@ mod short_name_alias_tests {
             dir_listing_order: 6,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: &DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: &[DirDownloadFmt::Targz],
             redirect_trailing_slash: true,
@@ -2556,6 +2638,8 @@ mod dir_path_tests {
             dir_listing_order: 6,
             #[cfg(feature = "directory-listing")]
             dir_listing_format: &DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: &[],
             redirect_trailing_slash,

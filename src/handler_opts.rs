@@ -16,7 +16,7 @@ use std::{
 use crate::{cors, logger::AccessLogFormat, settings::Advanced};
 
 #[cfg(feature = "directory-listing")]
-use crate::settings::file::DirListFmt;
+use crate::{directory_listing::DirSizes, settings::file::DirListFmt};
 
 #[cfg(feature = "directory-listing-download")]
 use crate::settings::file::DirDownloadFmt;
@@ -74,6 +74,10 @@ pub struct RequestHandlerOpts {
     #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing")))]
     /// Directory listing format feature.
     pub dir_listing_format: DirListFmt,
+    /// Recursive directory sizes shown in directory listings, filled in by a background worker.
+    #[cfg(feature = "directory-listing")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing")))]
+    pub dir_listing_sizes: Option<Arc<DirSizes>>,
     /// Directory listing download feature.
     #[cfg(feature = "directory-listing-download")]
     #[cfg_attr(docsrs, doc(cfg(feature = "directory-listing-download")))]
@@ -165,6 +169,8 @@ impl Default for RequestHandlerOpts {
             dir_listing_order: 6, // unordered
             #[cfg(feature = "directory-listing")]
             dir_listing_format: DirListFmt::Html,
+            #[cfg(feature = "directory-listing")]
+            dir_listing_sizes: None,
             #[cfg(feature = "directory-listing-download")]
             dir_listing_download: Vec::new(),
             cors: None,

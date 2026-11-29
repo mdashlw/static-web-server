@@ -196,6 +196,8 @@ impl Settings {
         let mut directory_listing_order = opts.directory_listing_order;
         #[cfg(feature = "directory-listing")]
         let mut directory_listing_format = opts.directory_listing_format;
+        #[cfg(feature = "directory-listing")]
+        let mut directory_listing_size_cache = opts.directory_listing_size_cache;
 
         #[cfg(feature = "directory-listing-download")]
         let mut directory_listing_download = opts.directory_listing_download;
@@ -385,6 +387,10 @@ impl Settings {
                 #[cfg(feature = "directory-listing")]
                 if let Some(v) = general.directory_listing_format {
                     directory_listing_format = v
+                }
+                #[cfg(feature = "directory-listing")]
+                if let Some(v) = general.directory_listing_size_cache {
+                    directory_listing_size_cache = Some(v)
                 }
                 #[cfg(feature = "directory-listing-download")]
                 if let Some(v) = general.directory_listing_download {
@@ -716,6 +722,8 @@ impl Settings {
                 directory_listing_order,
                 #[cfg(feature = "directory-listing")]
                 directory_listing_format,
+                #[cfg(feature = "directory-listing")]
+                directory_listing_size_cache,
                 #[cfg(feature = "directory-listing-download")]
                 directory_listing_download,
                 #[cfg(feature = "basic-auth")]

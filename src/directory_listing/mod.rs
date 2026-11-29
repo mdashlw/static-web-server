@@ -9,6 +9,7 @@
 mod autoindex;
 mod dir;
 mod file;
+pub mod sizes;
 mod sort;
 mod style;
 
@@ -18,6 +19,7 @@ pub mod download;
 
 pub(crate) use autoindex::*;
 pub use dir::*;
+pub use sizes::{DirSizes, DirSizesOpts};
 
 use crate::handler_opts::RequestHandlerOpts;
 
