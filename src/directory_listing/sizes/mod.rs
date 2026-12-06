@@ -30,15 +30,16 @@ use tree::{NodeId, SizeIndex};
 pub struct DirSizesOpts {
     /// Count hidden files and directories (dotfiles).
     pub include_hidden: bool,
-    /// Count the files that symlinks inside the root directory point to.
+    /// Follow symlinks to files and directories inside the root directory.
     pub follow_symlinks: bool,
 }
 
 /// Recursive directory sizes shared by the directory listings.
 ///
-/// The size of a directory is the sum of the lengths of the regular files below it that a
-/// listing would show under the same `DirSizesOpts`. A symlink to a directory adds nothing:
-/// its target is counted once, where it is.
+/// The size of a directory is the sum of the lengths of the regular files reachable below it
+/// under the same `DirSizesOpts`. With `follow_symlinks`, symlinks to directories inside the
+/// root are followed (including targets under hidden directories), counted once per ancestor,
+/// and shown with their target's size.
 #[derive(Default)]
 pub struct DirSizes {
     index: RwLock<Arc<SizeIndex>>,

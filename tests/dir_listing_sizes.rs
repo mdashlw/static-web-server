@@ -227,4 +227,40 @@ mod tests {
         let entries = json_listing(&base_path, "/docs/", None, Some(&sizes)).await;
         assert_eq!(entry(&entries, "api"), Some(512));
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dir_listing_sizes_symlink_into_hidden_dir_shows_sizes_and_keeps_hidden_dir_unlisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join(".backing/store/data/file.bin"), 1024);
+        write(&root.join(".backing/store/data/sub/part.bin"), 512);
+        write(&root.join(".backing/store/data/.hidden.bin"), 4096);
+        write(&root.join(".backing/store/unlinked/skip.bin"), 8192);
+        fs::create_dir(root.join("public")).unwrap();
+        std::os::unix::fs::symlink(root.join(".backing/store/data"), root.join("public/data"))
+            .unwrap();
+
+        let base_path = root.to_path_buf();
+        let sizes = compute(&base_path);
+
+        let entries = json_listing(&base_path, "/", None, Some(&sizes)).await;
+        assert_eq!(entry(&entries, "public"), Some(1536));
+        assert!(
+            !entries.iter().any(|e| e.name == ".backing"),
+            "hidden backing directory must not be listed: {entries:?}"
+        );
+
+        let entries = json_listing(&base_path, "/public/", None, Some(&sizes)).await;
+        assert_eq!(entry(&entries, "data"), Some(1536));
+
+        let entries = json_listing(&base_path, "/public/data/", None, Some(&sizes)).await;
+        assert_eq!(entry(&entries, "sub"), Some(512));
+        assert_eq!(entry(&entries, "file.bin"), Some(1024));
+
+        // Bridge ancestors expose no size through `DirSizes::get` either
+        let canonical = root.canonicalize().unwrap();
+        assert_eq!(sizes.get(&canonical.join(".backing")), None);
+        assert_eq!(sizes.get(&canonical.join(".backing/store")), None);
+    }
 }

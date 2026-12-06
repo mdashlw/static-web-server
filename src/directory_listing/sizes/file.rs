@@ -9,11 +9,12 @@
 //!
 //! ```text
 //! magic    8 bytes  "SWSDSIZE"
-//! version  u32      2
+//! version  u32      3
 //! options  u8       bit 0: include hidden, bit 1: follow symlinks
 //! roots    u32 count, then each root as a path
 //! trees    one per root: u32 node count, then each node breadth-first as a name,
-//!          a u64 size and a u32 child count; the first node is the root, with an empty name
+//!          a u64 size and a u32 child count (the first node is the root, with an empty name),
+//!          then a u32 bridge count and that many sorted u32 bridge node ids
 //! path     u32 byte length, then the bytes (`as_bytes` on Unix, UTF-16 on Windows, UTF-8 elsewhere)
 //! ```
 //!
@@ -30,7 +31,7 @@ use super::tree::{DirTree, Node, SizeIndex};
 use crate::{Context, Result};
 
 const MAGIC: &[u8; 8] = b"SWSDSIZE";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Nodes allocated up front at most, so a corrupt count can't reserve much memory.
 const MAX_PREALLOCATED_NODES: usize = 1 << 16;
 /// Upper bound of an encoded path, far above any OS path limit, so a corrupt length fails fast.
@@ -102,6 +103,10 @@ fn encode(out: &mut impl Write, key: &CacheKey<'_>, sizes: &SizeIndex) -> Result
             out.write_all(&node.size.to_le_bytes())?;
             out.write_all(&node.child_count.to_le_bytes())?;
         }
+        out.write_all(&u32::try_from(tree.bridge_nodes().len())?.to_le_bytes())?;
+        for &id in tree.bridge_nodes() {
+            out.write_all(&id.to_le_bytes())?;
+        }
     }
     out.flush()?;
     Ok(())
@@ -156,7 +161,16 @@ fn decode_tree(input: &mut impl Read, root: PathBuf) -> Result<DirTree> {
             child_count,
         });
     }
-    DirTree::from_breadth_first(root, nodes).with_context(|| "directories don't form a valid tree")
+    let bridges_len = usize::try_from(u32::from_le_bytes(read_array(input)?))?;
+    if bridges_len >= len {
+        bail!("bridge directory count {bridges_len} out of range");
+    }
+    let mut bridge_nodes = Vec::with_capacity(bridges_len.min(MAX_PREALLOCATED_NODES));
+    for _ in 0..bridges_len {
+        bridge_nodes.push(u32::from_le_bytes(read_array(input)?));
+    }
+    DirTree::from_breadth_first(root, nodes, bridge_nodes)
+        .with_context(|| "directories don't form a valid tree")
 }
 
 fn encode_opts(opts: DirSizesOpts) -> u8 {
@@ -430,12 +444,12 @@ mod tests {
         assert!(decode(&mut bad_magic.as_slice(), &key).is_err());
 
         let mut bad_version = buf.clone();
-        bad_version[MAGIC.len()] = 1;
+        bad_version[MAGIC.len()] = 2;
         assert!(decode(&mut bad_version.as_slice(), &key).is_err());
 
-        // The child count of the last node, which has no room for a child
+        // The child count of the last node, right before the 4-byte bridge count
         let mut bad_shape = buf;
-        let at = bad_shape.len() - 4;
+        let at = bad_shape.len() - 8;
         bad_shape[at] = 1;
         let Err(err) = decode(&mut bad_shape.as_slice(), &key) else {
             panic!("corrupt tree must be rejected");
@@ -459,6 +473,41 @@ mod tests {
             panic!("oversized length must be rejected");
         };
         assert!(format!("{err:#}").contains("out of range"), "{err:#}");
+    }
+
+    #[test]
+    fn size_cache_round_trips_bridge_nodes() {
+        let root = PathBuf::from("/srv/www");
+        let bridge = |parent, name: &str| WalkedDir {
+            parent,
+            name: OsStr::new(name).into(),
+            own_size: None,
+        };
+        let tree = tree::build_with_symlinks(
+            root.clone(),
+            vec![
+                walked(0, "", 0),
+                walked(0, "public", 0),
+                bridge(0, ".backing"),
+                bridge(2, "store"),
+                walked(3, "data", 1500),
+            ],
+            &[(1, 4)],
+        )
+        .unwrap();
+        let roots = vec![root.clone()];
+        let key = CacheKey {
+            roots: &roots,
+            opts: OPTS,
+        };
+        let index = SizeIndex::new(vec![tree]);
+        let buf = encoded(&key, &index);
+        let decoded = decode(&mut buf.as_slice(), &key).unwrap().unwrap();
+        assert_eq!(decoded.size(&root.join("public")), Some(1500));
+        assert_eq!(decoded.size(&root.join(".backing/store/data")), Some(1500));
+        assert_eq!(decoded.size(&root.join(".backing")), None);
+        assert_eq!(decoded.size(&root.join(".backing/store")), None);
+        assert_eq!(decoded.len(), 2);
     }
 
     #[test]

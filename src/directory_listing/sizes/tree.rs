@@ -9,6 +9,7 @@
 //! so a directory is found with one binary search per path component and no path is stored
 //! whole: each directory costs 32 bytes plus its name, however deep it is.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
@@ -32,14 +33,22 @@ pub(super) struct Node {
 pub(super) struct DirTree {
     root: PathBuf,
     nodes: Vec<Node>,
+    /// Sorted ids of ancestor-only nodes kept so symlink targets below them can be looked up,
+    /// whose own sizes are unknown. Empty when every directory below the root was walked.
+    bridge_nodes: Vec<NodeId>,
 }
 
 impl DirTree {
     /// Builds a tree from `nodes` in breadth-first order, as `nodes()` returns them.
     ///
     /// `first_child` is recomputed from the child counts. Fails when the nodes don't form a
-    /// tree rooted at the first node, or siblings aren't in strictly increasing name order.
-    pub(super) fn from_breadth_first(root: PathBuf, mut nodes: Vec<Node>) -> Result<Self> {
+    /// tree rooted at the first node, siblings aren't in strictly increasing name order, or
+    /// `bridge_nodes` isn't strictly increasing within `1..nodes.len()`.
+    pub(super) fn from_breadth_first(
+        root: PathBuf,
+        mut nodes: Vec<Node>,
+        bridge_nodes: Vec<NodeId>,
+    ) -> Result<Self> {
         if nodes.is_empty() || u32::try_from(nodes.len()).is_err() {
             bail!("invalid directory count {}", nodes.len());
         }
@@ -63,7 +72,12 @@ impl DirTree {
         if next != nodes.len() {
             bail!("{} directories have no parent", nodes.len() - next);
         }
-        Ok(Self { root, nodes })
+        validate_bridge_nodes(&bridge_nodes, nodes.len())?;
+        Ok(Self {
+            root,
+            nodes,
+            bridge_nodes,
+        })
     }
 
     /// Returns the canonical root directory.
@@ -74,6 +88,11 @@ impl DirTree {
     /// Returns the nodes in breadth-first order, the root first.
     pub(super) fn nodes(&self) -> &[Node] {
         &self.nodes
+    }
+
+    /// Returns the sorted ids of bridge nodes whose own sizes are unknown.
+    pub(super) fn bridge_nodes(&self) -> &[NodeId] {
+        &self.bridge_nodes
     }
 
     /// Returns the node of the canonical directory `dir`, `None` when it isn't in the tree.
@@ -99,17 +118,20 @@ impl DirTree {
         to_node_id(first + i).ok()
     }
 
-    /// Returns the size of `node`, `None` for the root, which is never exposed.
+    /// Returns the size of `node`, `None` for the root or a bridge node.
     pub(super) fn size(&self, node: NodeId) -> Option<u64> {
         if node == 0 {
+            return None;
+        }
+        if !self.bridge_nodes.is_empty() && self.bridge_nodes.binary_search(&node).is_ok() {
             return None;
         }
         self.nodes.get(node as usize).map(|node| node.size)
     }
 
-    /// Returns the number of directories below the root.
+    /// Returns the number of directories below the root with a known size.
     pub(super) fn len(&self) -> usize {
-        self.nodes.len() - 1
+        self.nodes.len() - 1 - self.bridge_nodes.len()
     }
 }
 
@@ -127,28 +149,325 @@ pub(super) struct WalkedDir {
 ///
 /// Id `0` is the root. A directory that couldn't be read is left out, root aside. Fails when a
 /// directory's parent doesn't have a lower id, or there are more than `NodeId::MAX`.
-pub(super) fn build(root: PathBuf, mut dirs: Vec<WalkedDir>) -> Result<DirTree> {
+pub(super) fn build(root: PathBuf, dirs: Vec<WalkedDir>) -> Result<DirTree> {
     if dirs.is_empty() {
         bail!("walk of {} has no root", root.display());
     }
     to_node_id(dirs.len())?;
     let (totals, child_counts) = sum_into_parents(&dirs)?;
-    let children = Children::group(&dirs, &child_counts);
+    let children = Children::group(&dirs, &child_counts, |id| dirs[id].own_size.is_some());
+    Ok(assemble_tree(
+        root,
+        dirs,
+        &totals,
+        &child_counts,
+        children,
+        false,
+    ))
+}
 
+/// Builds the tree of `root` from walked directories and directory symlink edges.
+///
+/// Id `0` is `root`, and every directory's parent must have a lower id. Each directory's size
+/// sums the unique readable directories reachable from it through real subdirectories and
+/// `symlink_edges`, skipping direct links to a directory itself or its filesystem ancestors.
+/// Unwalked ancestors of readable symlink targets (such as a hidden directory holding mounted
+/// targets) are kept as bridge nodes whose own sizes stay `None`.
+pub(super) fn build_with_symlinks(
+    root: PathBuf,
+    dirs: Vec<WalkedDir>,
+    symlink_edges: &[(NodeId, NodeId)],
+) -> Result<DirTree> {
+    if dirs.is_empty() {
+        bail!("walk of {} has no root", root.display());
+    }
+    to_node_id(dirs.len())?;
+    for (id, dir) in dirs.iter().enumerate().skip(1) {
+        if (dir.parent as usize) >= id {
+            bail!("directory {id} was found before its parent {}", dir.parent);
+        }
+    }
+
+    let forest = RealForest::build(&dirs);
+    let totals = compute_symlink_totals(&dirs, &forest, symlink_edges);
+    let (keep, child_counts) = mark_kept_nodes(&dirs);
+    let children = Children::group(&dirs, &child_counts, |id| keep[id]);
+    Ok(assemble_tree(
+        root,
+        dirs,
+        &totals,
+        &child_counts,
+        children,
+        true,
+    ))
+}
+
+/// Marks every readable directory and any bridge ancestors needed to reach them from the root.
+fn mark_kept_nodes(dirs: &[WalkedDir]) -> (Vec<bool>, Vec<u32>) {
+    let mut keep = vec![false; dirs.len()];
+    keep[0] = true;
+    let mut child_counts = vec![0u32; dirs.len()];
+    for id in (1..dirs.len()).rev() {
+        if dirs[id].own_size.is_some() || keep[id] {
+            keep[id] = true;
+            let parent = dirs[id].parent as usize;
+            keep[parent] = true;
+            child_counts[parent] += 1;
+        }
+    }
+    (keep, child_counts)
+}
+
+/// Materializes a breadth-first `DirTree` from grouped children, moving directory names in place.
+fn assemble_tree(
+    root: PathBuf,
+    mut dirs: Vec<WalkedDir>,
+    totals: &[u64],
+    child_counts: &[u32],
+    children: Children,
+    track_bridges: bool,
+) -> DirTree {
     let mut first_child: NodeId = 1;
     let mut nodes = Vec::with_capacity(children.ids.len() + 1);
+    let mut bridge_nodes = Vec::new();
     for id in children.breadth_first() {
+        let bfs_id = nodes.len() as NodeId;
         let id = id as usize;
         let child_count = child_counts[id];
+        let is_bridge = track_bridges && id != 0 && dirs[id].own_size.is_none();
+        if is_bridge {
+            bridge_nodes.push(bfs_id);
+        }
         nodes.push(Node {
             name: std::mem::take(&mut dirs[id].name),
-            size: totals[id],
+            size: if is_bridge { 0 } else { totals[id] },
             first_child,
             child_count,
         });
         first_child += child_count;
     }
-    Ok(DirTree { root, nodes })
+    DirTree {
+        root,
+        nodes,
+        bridge_nodes,
+    }
+}
+
+/// Real filesystem forest of readable walked directories, with Euler tour intervals.
+struct RealForest {
+    parent: Vec<Option<NodeId>>,
+    tin: Vec<u32>,
+    tout: Vec<u32>,
+    tree_size: Vec<u64>,
+}
+
+impl RealForest {
+    fn build(dirs: &[WalkedDir]) -> Self {
+        let len = dirs.len();
+        let mut parent = vec![None; len];
+        let mut child_counts = vec![0u32; len];
+        for (id, dir) in dirs.iter().enumerate().skip(1) {
+            if dir.own_size.is_none() {
+                continue;
+            }
+            let p = dir.parent as usize;
+            if is_readable(p, dirs) {
+                parent[id] = Some(dir.parent);
+                child_counts[p] += 1;
+            }
+        }
+
+        let (offsets, children) = build_csr(len, &child_counts, |id| parent[id]);
+
+        let mut tin = vec![0u32; len];
+        let mut tout = vec![0u32; len];
+        let mut tree_size = vec![0u64; len];
+        let mut timer: u32 = 0;
+        let mut stack: Vec<(NodeId, bool)> = Vec::new();
+
+        for (id, p) in parent.iter().enumerate() {
+            if !is_readable(id, dirs) || p.is_some() {
+                continue;
+            }
+            stack.push((id as NodeId, true));
+            while let Some((u, entering)) = stack.pop() {
+                let u_idx = u as usize;
+                let range = offsets[u_idx] as usize..offsets[u_idx + 1] as usize;
+                if entering {
+                    tin[u_idx] = timer;
+                    timer += 1;
+                    stack.push((u, false));
+                    for &child in &children[range] {
+                        stack.push((child, true));
+                    }
+                } else {
+                    let mut sum = dirs[u_idx].own_size.unwrap_or(0);
+                    for &child in &children[range] {
+                        sum = sum.saturating_add(tree_size[child as usize]);
+                    }
+                    tree_size[u_idx] = sum;
+                    tout[u_idx] = timer;
+                }
+            }
+        }
+
+        Self {
+            parent,
+            tin,
+            tout,
+            tree_size,
+        }
+    }
+}
+
+fn is_readable(id: usize, dirs: &[WalkedDir]) -> bool {
+    id == 0 || dirs[id].own_size.is_some()
+}
+
+/// Returns whether `ancestor` is `node` or a filesystem ancestor of `node`.
+///
+/// Relies on every directory having `parent < id`, which guarantees termination.
+fn is_fs_ancestor(dirs: &[WalkedDir], ancestor: NodeId, mut node: NodeId) -> bool {
+    loop {
+        if node == ancestor {
+            return true;
+        }
+        if node == 0 {
+            return false;
+        }
+        node = dirs[node as usize].parent;
+    }
+}
+
+/// Computes each readable directory's recursive size across both real subtrees and symlinks.
+fn compute_symlink_totals(
+    dirs: &[WalkedDir],
+    forest: &RealForest,
+    symlink_edges: &[(NodeId, NodeId)],
+) -> Vec<u64> {
+    let mut edges: Vec<(u32, NodeId)> = Vec::new();
+    let mut affected = vec![false; dirs.len()];
+
+    for &(from, to) in symlink_edges {
+        let from_idx = from as usize;
+        let to_idx = to as usize;
+        if to == 0 || from_idx >= dirs.len() || to_idx >= dirs.len() {
+            continue;
+        }
+        if !is_readable(from_idx, dirs) || dirs[to_idx].own_size.is_none() {
+            continue;
+        }
+        // Skip links back to a directory itself or its filesystem ancestors
+        if is_fs_ancestor(dirs, to, from) {
+            continue;
+        }
+        edges.push((forest.tin[from_idx], to));
+        let mut cur = Some(from);
+        while let Some(c) = cur {
+            let c_idx = c as usize;
+            if affected[c_idx] {
+                break;
+            }
+            affected[c_idx] = true;
+            cur = forest.parent[c_idx];
+        }
+    }
+
+    let mut totals = forest.tree_size.clone();
+    if edges.is_empty() {
+        return totals;
+    }
+    edges.sort_unstable();
+    edges.dedup();
+
+    let mut visited: HashSet<NodeId> = HashSet::new();
+    let mut worklist: Vec<NodeId> = Vec::new();
+    let mut intervals: Vec<(u32, u32, u64)> = Vec::new();
+
+    for (v, is_affected) in affected.into_iter().enumerate() {
+        if !is_affected {
+            continue;
+        }
+        visited.clear();
+        worklist.clear();
+        intervals.clear();
+
+        let v_id = v as NodeId;
+        visited.insert(v_id);
+        worklist.push(v_id);
+
+        while let Some(w) = worklist.pop() {
+            let w_idx = w as usize;
+            let lo = forest.tin[w_idx];
+            let hi = forest.tout[w_idx];
+            intervals.push((lo, hi, forest.tree_size[w_idx]));
+
+            let start = edges.partition_point(|&(tin_u, _)| tin_u < lo);
+            let end = edges.partition_point(|&(tin_u, _)| tin_u < hi);
+            for &(_, target) in &edges[start..end] {
+                if visited.insert(target) {
+                    worklist.push(target);
+                }
+            }
+        }
+
+        intervals.sort_unstable_by_key(|&(lo, _, _)| lo);
+        let mut sum = 0u64;
+        let mut covered_end = 0u32;
+        for &(lo, hi, size) in &intervals {
+            if hi <= covered_end {
+                continue;
+            }
+            debug_assert!(lo >= covered_end);
+            sum = sum.saturating_add(size);
+            covered_end = hi;
+        }
+        totals[v] = sum;
+    }
+
+    totals
+}
+
+/// Builds a compressed-sparse-row child table from `parent_of(id)` for `id in 1..len`.
+fn build_csr(
+    len: usize,
+    child_counts: &[u32],
+    parent_of: impl Fn(usize) -> Option<NodeId>,
+) -> (Vec<u32>, Vec<NodeId>) {
+    let mut offsets = Vec::with_capacity(len + 1);
+    let mut offset: u32 = 0;
+    for &count in child_counts {
+        offsets.push(offset);
+        offset += count;
+    }
+    offsets.push(offset);
+
+    let mut next = offsets.clone();
+    let mut ids = vec![0 as NodeId; offset as usize];
+    for id in 1..len {
+        if let Some(parent) = parent_of(id) {
+            let slot = &mut next[parent as usize];
+            ids[*slot as usize] = id as NodeId;
+            *slot += 1;
+        }
+    }
+    (offsets, ids)
+}
+
+fn validate_bridge_nodes(bridge_nodes: &[NodeId], node_count: usize) -> Result {
+    let mut prev: Option<NodeId> = None;
+    for &id in bridge_nodes {
+        if id == 0 || (id as usize) >= node_count {
+            bail!("bridge directory id {id} out of range");
+        }
+        if let Some(p) = prev
+            && id <= p
+        {
+            bail!("bridge directory ids are not sorted");
+        }
+        prev = Some(id);
+    }
+    Ok(())
 }
 
 /// Returns the recursive size of each directory and its number of readable subdirectories.
@@ -180,28 +499,11 @@ struct Children {
 }
 
 impl Children {
-    /// Groups `dirs` by parent. `child_counts` comes from `sum_into_parents`, which counts
-    /// the same readable directories, so every group fits its slice exactly.
-    fn group(dirs: &[WalkedDir], child_counts: &[u32]) -> Self {
-        let mut offsets = Vec::with_capacity(child_counts.len() + 1);
-        let mut offset: u32 = 0;
-        for count in child_counts {
-            offsets.push(offset);
-            offset += count;
-        }
-        offsets.push(offset);
-
-        let mut next = offsets.clone();
-        let mut ids = vec![0 as NodeId; offset as usize];
-        for (id, dir) in dirs.iter().enumerate().skip(1) {
-            if dir.own_size.is_some() {
-                let slot = &mut next[dir.parent as usize];
-                // `build` checked that every id fits a `NodeId`
-                ids[*slot as usize] = id as NodeId;
-                *slot += 1;
-            }
-        }
-
+    /// Groups kept directories by parent, sorting each sibling group by name.
+    fn group(dirs: &[WalkedDir], child_counts: &[u32], keep: impl Fn(usize) -> bool) -> Self {
+        let (offsets, ids) = build_csr(dirs.len(), child_counts, |id| {
+            keep(id).then_some(dirs[id].parent)
+        });
         let mut children = Self { offsets, ids };
         for parent in 0..dirs.len() {
             let range = children.range(parent);
@@ -373,6 +675,70 @@ mod tests {
                 prop_assert_eq!(tree.size(node.unwrap()), Some(size));
             }
         }
+
+        #[test]
+        fn dir_tree_with_symlinks_matches_brute_force_reachability(
+            dirs in arbitrary::walk(60),
+            raw_edges in proptest::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>()), 0..40),
+        ) {
+            let root = PathBuf::from("/r");
+            let mut paths: Vec<PathBuf> = vec![root.clone()];
+            for id in 1..dirs.len() {
+                let p = paths[dirs[id].parent as usize].join(&*dirs[id].name);
+                paths.push(p);
+            }
+            let edges: Vec<(NodeId, NodeId)> = raw_edges
+                .into_iter()
+                .map(|(a, b)| (a.index(dirs.len()) as NodeId, b.index(dirs.len()) as NodeId))
+                .collect();
+
+            let is_readable_id = |id: usize| id == 0 || dirs[id].own_size.is_some();
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); dirs.len()];
+            for (id, dir) in dirs.iter().enumerate().skip(1) {
+                let parent = dir.parent as usize;
+                if is_readable_id(id) && is_readable_id(parent) {
+                    adj[parent].push(id);
+                }
+            }
+            for &(from, to) in &edges {
+                let from = from as usize;
+                let to = to as usize;
+                if to != 0
+                    && is_readable_id(from)
+                    && is_readable_id(to)
+                    && !paths[from].starts_with(&paths[to])
+                {
+                    adj[from].push(to);
+                }
+            }
+
+            let own_sizes: Vec<Option<u64>> = dirs.iter().map(|d| d.own_size).collect();
+            let tree = build_with_symlinks(root.clone(), dirs, &edges).unwrap();
+            let readable_count = own_sizes.iter().skip(1).filter(|s| s.is_some()).count();
+            prop_assert_eq!(tree.len(), readable_count);
+
+            for (id, own_size) in own_sizes.iter().enumerate().skip(1) {
+                let found = tree.find(&paths[id]).and_then(|n| tree.size(n));
+                if own_size.is_none() {
+                    prop_assert_eq!(found, None, "{} is unreadable", paths[id].display());
+                    continue;
+                }
+                let mut seen = vec![false; own_sizes.len()];
+                let mut stack = vec![id];
+                seen[id] = true;
+                let mut expected_size = 0u64;
+                while let Some(u) = stack.pop() {
+                    expected_size = expected_size.saturating_add(own_sizes[u].unwrap_or(0));
+                    for &next in &adj[u] {
+                        if !seen[next] {
+                            seen[next] = true;
+                            stack.push(next);
+                        }
+                    }
+                }
+                prop_assert_eq!(found, Some(expected_size), "{}", paths[id].display());
+            }
+        }
     }
 
     fn walked(parent: NodeId, name: &str, own_size: Option<u64>) -> WalkedDir {
@@ -474,29 +840,73 @@ mod tests {
                 child_count: n.child_count,
             })
             .collect();
-        let rebuilt = DirTree::from_breadth_first(PathBuf::from("/r"), nodes).unwrap();
+        let rebuilt = DirTree::from_breadth_first(PathBuf::from("/r"), nodes, Vec::new()).unwrap();
         let b = rebuilt.find(Path::new("/r/b/y")).unwrap();
         assert_eq!(rebuilt.size(b), Some(1000));
     }
 
     #[test]
+    fn dir_tree_handles_very_deep_and_large_trees_with_symlinks() {
+        // 5,000-level deep chain plus a 5,000-node hidden subtree linked from the bottom,
+        // exercising iterative Euler tour, ancestor checks, and BFS without stack overflow.
+        let depth: u32 = 5_000;
+        let mut dirs = Vec::with_capacity((depth as usize) * 2 + 2);
+        dirs.push(walked(0, "", Some(0)));
+        for i in 1..=depth {
+            dirs.push(walked(i - 1, &format!("d{i}"), Some(1)));
+        }
+        let hidden_root = dirs.len() as NodeId;
+        dirs.push(walked(0, ".hidden", None));
+        let target_root = dirs.len() as NodeId;
+        dirs.push(walked(hidden_root, "target", Some(10)));
+        for i in 1..depth {
+            dirs.push(walked(target_root + i - 1, &format!("t{i}"), Some(1)));
+        }
+
+        // Link deepest visible node to the hidden target, plus a link back to an ancestor
+        let edges = [(depth, target_root), (target_root + depth - 1, 1)];
+        let tree = build_with_symlinks(PathBuf::from("/r"), dirs, &edges).unwrap();
+
+        let target_total = 10 + u64::from(depth - 1);
+        // `target_root + depth - 1` links to `d1` (not its filesystem ancestor), so target
+        // and visible chain mutually reach each other (each counted once).
+        let combined = u64::from(depth) + target_total;
+        assert_eq!(
+            tree.size(tree.find(Path::new("/r/d1")).unwrap()),
+            Some(combined)
+        );
+        assert_eq!(
+            tree.size(tree.find(Path::new("/r/.hidden/target")).unwrap()),
+            Some(combined)
+        );
+        assert_eq!(tree.size(tree.find(Path::new("/r/.hidden")).unwrap()), None);
+        assert_eq!(tree.len(), (depth as usize) * 2);
+    }
+
+    #[test]
     fn dir_tree_from_breadth_first_rejects_invalid_shapes() {
         let root = || PathBuf::from("/r");
-        assert!(DirTree::from_breadth_first(root(), vec![]).is_err());
+        assert!(DirTree::from_breadth_first(root(), vec![], vec![]).is_err());
         // Unsorted siblings
         let nodes = vec![node("", 2), node("b", 0), node("a", 0)];
-        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        assert!(DirTree::from_breadth_first(root(), nodes, vec![]).is_err());
         // Duplicate siblings
         let nodes = vec![node("", 2), node("a", 0), node("a", 0)];
-        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        assert!(DirTree::from_breadth_first(root(), nodes, vec![]).is_err());
         // More children than nodes
         let nodes = vec![node("", 3), node("a", 0)];
-        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        assert!(DirTree::from_breadth_first(root(), nodes, vec![]).is_err());
         // A node without a parent
         let nodes = vec![node("", 1), node("a", 0), node("b", 0)];
-        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        assert!(DirTree::from_breadth_first(root(), nodes, vec![]).is_err());
         // A child pointing back at its parent
         let nodes = vec![node("", 1), node("a", 1)];
-        assert!(DirTree::from_breadth_first(root(), nodes).is_err());
+        assert!(DirTree::from_breadth_first(root(), nodes, vec![]).is_err());
+        // Invalid bridge node ids: root, out of range, unsorted, duplicate
+        let valid = || vec![node("", 2), node("a", 0), node("b", 0)];
+        assert!(DirTree::from_breadth_first(root(), valid(), vec![0]).is_err());
+        assert!(DirTree::from_breadth_first(root(), valid(), vec![3]).is_err());
+        assert!(DirTree::from_breadth_first(root(), valid(), vec![2, 1]).is_err());
+        assert!(DirTree::from_breadth_first(root(), valid(), vec![1, 1]).is_err());
     }
 }

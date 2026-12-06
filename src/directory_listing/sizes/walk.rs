@@ -8,12 +8,15 @@
 //! Workers share a queue of directories. Each reads a directory to the end, closes it, and
 //! queues its subdirectories, so a worker holds one open directory at a time however deep
 //! the tree is. Directories are told apart from files by the entry type the OS returns with
-//! the entry, so only files cost a `stat`. Symlinks to directories are not followed: their
-//! target is counted where it is, once, and a listing shows the target's size for the link.
+//! the entry, so only files cost a `stat`. When `follow_symlinks` is set, symlinks to
+//! directories inside the root are followed (including targets under hidden directories),
+//! deduplicated by canonical path, and included in their parent's size without double-counting
+//! shared targets or following direct ancestor cycles.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, DirEntry};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -23,6 +26,8 @@ use crate::Result;
 
 /// Upper bound of the walk threads, which share the CPUs with the server.
 const MAX_WORKERS: usize = 8;
+/// Direct children stored as a linear list before promoting a directory to a hash map.
+const CHILD_MAP_THRESHOLD: usize = 16;
 
 /// Computes the size trees of the canonical `roots`.
 ///
@@ -82,7 +87,11 @@ fn run(walk: Walk<'_>, workers: usize) -> Result<DirTree> {
             root.display()
         );
     }
+    if walk.opts.follow_symlinks {
+        return build_with_symlinks(walk, found);
+    }
     let len = walk.next_id.load(Ordering::Relaxed);
+
     let mut dirs: Vec<WalkedDir> = (0..len)
         .map(|_| WalkedDir {
             parent: 0,
@@ -106,6 +115,26 @@ fn run(walk: Walk<'_>, workers: usize) -> Result<DirTree> {
     tree::build(root.to_path_buf(), dirs)
 }
 
+fn build_with_symlinks(walk: Walk<'_>, found: Vec<Found>) -> Result<DirTree> {
+    let root = walk.root;
+    let trie = walk
+        .queue
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .trie;
+    let mut dirs = trie.into_walked_dirs();
+    let mut symlink_edges = Vec::new();
+    for found in found {
+        for (id, size) in found.sizes {
+            if let Some(slot) = dirs.get_mut(id as usize) {
+                slot.own_size = Some(size);
+            }
+        }
+        symlink_edges.extend(found.symlink_edges);
+    }
+    tree::build_with_symlinks(root.to_path_buf(), dirs, &symlink_edges)
+}
+
 struct Job {
     id: NodeId,
     dir: PathBuf,
@@ -115,13 +144,160 @@ struct Queue {
     jobs: Vec<Job>,
     /// Jobs queued or being read; the walk ends when it reaches `0`.
     pending: usize,
+    /// Compact path trie populated only when `follow_symlinks` is set so real paths and
+    /// symlink targets reaching the same directory are walked once without storing whole paths.
+    trie: PathTrie,
 }
 
-/// What one worker found: directories by walk id, and the size of the files in each read.
+/// Compact trie of canonical paths below the root, storing each directory name once.
+///
+/// Every node's parent is inserted before its children, so `parent < id` always holds.
+#[derive(Default)]
+struct PathTrie {
+    nodes: Vec<TrieNode>,
+    children: Vec<ChildIndex>,
+}
+
+struct TrieNode {
+    parent: NodeId,
+    name: Box<OsStr>,
+    /// Whether this directory was queued to be walked (false for unwalked bridge ancestors).
+    queued: bool,
+}
+
+/// Boxed behind `ChildIndex::Map` so leaves and small directories stay 24 bytes.
+struct ChildMap(HashMap<Box<OsStr>, NodeId>);
+
+enum ChildIndex {
+    Empty,
+    List(Vec<NodeId>),
+    Map(Box<ChildMap>),
+}
+
+impl PathTrie {
+    fn new_rooted() -> Self {
+        Self {
+            nodes: vec![TrieNode {
+                parent: 0,
+                name: Box::default(),
+                queued: true,
+            }],
+            children: vec![ChildIndex::Empty],
+        }
+    }
+
+    fn find_child(&self, parent: NodeId, name: &OsStr) -> Option<NodeId> {
+        match &self.children[parent as usize] {
+            ChildIndex::Empty => None,
+            ChildIndex::List(ids) => ids
+                .iter()
+                .copied()
+                .find(|&id| self.nodes[id as usize].name.as_ref() == name),
+            ChildIndex::Map(map) => map.0.get(name).copied(),
+        }
+    }
+
+    fn insert_child(&mut self, parent: NodeId, name: Box<OsStr>, queued: bool) -> Option<NodeId> {
+        let id = NodeId::try_from(self.nodes.len()).ok()?;
+        let parent_idx = parent as usize;
+        match &mut self.children[parent_idx] {
+            ChildIndex::Empty => {
+                self.children[parent_idx] = ChildIndex::List(vec![id]);
+            }
+            ChildIndex::List(ids) if ids.len() < CHILD_MAP_THRESHOLD => {
+                ids.push(id);
+            }
+            ChildIndex::List(ids) => {
+                let mut map = HashMap::with_capacity(ids.len() + 1);
+                for &existing in ids.iter() {
+                    map.insert(self.nodes[existing as usize].name.clone(), existing);
+                }
+                map.insert(name.clone(), id);
+                self.children[parent_idx] = ChildIndex::Map(Box::new(ChildMap(map)));
+            }
+            ChildIndex::Map(map) => {
+                map.0.insert(name.clone(), id);
+            }
+        }
+        self.nodes.push(TrieNode {
+            parent,
+            name,
+            queued,
+        });
+        self.children.push(ChildIndex::Empty);
+        Some(id)
+    }
+
+    /// Interns a direct subdirectory `name` of `parent` and marks it queued.
+    ///
+    /// Returns `(id, newly_queued)`, or `None` when the node limit is reached.
+    fn intern_child(&mut self, parent: NodeId, name: Box<OsStr>) -> Option<(NodeId, bool)> {
+        if let Some(id) = self.find_child(parent, &name) {
+            let slot = &mut self.nodes[id as usize];
+            let newly_queued = !slot.queued;
+            slot.queued = true;
+            return Some((id, newly_queued));
+        }
+        let id = self.insert_child(parent, name, true)?;
+        Some((id, true))
+    }
+
+    /// Interns a canonical symlink target path under `root`, creating unqueued bridge nodes
+    /// for missing intermediate ancestors and marking the target itself queued.
+    ///
+    /// Returns `(id, newly_queued)`, or `None` when the node limit is reached or the path
+    /// is not a canonical descendant of `root`.
+    fn intern_path(&mut self, root: &Path, target: &Path) -> Option<(NodeId, bool)> {
+        let Ok(rel) = target.strip_prefix(root) else {
+            return Some((0, false));
+        };
+        let mut cur: NodeId = 0;
+        let mut components = rel.components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                return Some((0, false));
+            };
+            let is_leaf = components.peek().is_none();
+            if let Some(existing) = self.find_child(cur, name) {
+                cur = existing;
+                if is_leaf {
+                    let slot = &mut self.nodes[cur as usize];
+                    let newly_queued = !slot.queued;
+                    slot.queued = true;
+                    return Some((cur, newly_queued));
+                }
+            } else {
+                let id = self.insert_child(cur, name.into(), is_leaf)?;
+                cur = id;
+                if is_leaf {
+                    return Some((id, true));
+                }
+            }
+        }
+        Some((0, false))
+    }
+
+    /// Moves all nodes into `WalkedDir` entries, dropping the child lookup tables.
+    fn into_walked_dirs(self) -> Vec<WalkedDir> {
+        drop(self.children);
+        self.nodes
+            .into_iter()
+            .map(|node| WalkedDir {
+                parent: node.parent,
+                name: node.name,
+                own_size: None,
+            })
+            .collect()
+    }
+}
+
+/// What one worker found: directories by walk id, sizes of each directory read, and
+/// symlink-to-directory edges `(from, target)` when following symlinks.
 #[derive(Default)]
 struct Found {
     dirs: Vec<(NodeId, FoundDir)>,
     sizes: Vec<(NodeId, u64)>,
+    symlink_edges: Vec<(NodeId, NodeId)>,
 }
 
 struct FoundDir {
@@ -133,20 +309,26 @@ struct FoundDir {
 struct DirContents {
     files_size: u64,
     subdirs: Vec<Box<OsStr>>,
+    symlink_dirs: Vec<PathBuf>,
 }
 
 /// Finishes a job when dropped, so a worker that panics mid-directory still releases it and
 /// the other workers stop instead of waiting for it forever.
 ///
 /// A worker never holds the queue lock while a guard is alive: `next_job` runs before the
-/// guard exists and `finish_job` only from its `drop`. Otherwise the drop would deadlock.
+/// guard exists and `finish_job` only when the guard finishes or drops. Otherwise the drop
+/// would deadlock.
 struct JobGuard<'w, 'a> {
     walk: &'w Walk<'a>,
     jobs: Vec<Job>,
+    done: bool,
 }
 
 impl Drop for JobGuard<'_, '_> {
     fn drop(&mut self) {
+        if self.done {
+            return;
+        }
         if std::thread::panicking() {
             self.walk.failed.store(true, Ordering::Relaxed);
         }
@@ -170,6 +352,11 @@ struct Walk<'a> {
 
 impl<'a> Walk<'a> {
     fn new(root: &'a Path, opts: DirSizesOpts) -> Self {
+        let trie = if opts.follow_symlinks {
+            PathTrie::new_rooted()
+        } else {
+            PathTrie::default()
+        };
         Self {
             root,
             opts,
@@ -179,6 +366,7 @@ impl<'a> Walk<'a> {
                     dir: root.to_path_buf(),
                 }],
                 pending: 1,
+                trie,
             }),
             ready: Condvar::new(),
             next_id: AtomicUsize::new(1),
@@ -197,9 +385,16 @@ impl Walk<'_> {
             let mut guard = JobGuard {
                 walk: self,
                 jobs: Vec::new(),
+                done: false,
             };
-            if let Some(contents) = self.read(&job.dir) {
-                found.sizes.push((job.id, contents.files_size));
+            let Some(contents) = self.read(&job.dir) else {
+                continue;
+            };
+            found.sizes.push((job.id, contents.files_size));
+            if self.opts.follow_symlinks {
+                self.finish_job_with_symlinks(&job, contents, &mut found);
+                guard.done = true;
+            } else {
                 for name in contents.subdirs {
                     let Some(id) = self.new_id() else {
                         break;
@@ -251,6 +446,39 @@ impl Walk<'_> {
         }
     }
 
+    fn finish_job_with_symlinks(&self, job: &Job, contents: DirContents, found: &mut Found) {
+        let mut queue = self.lock();
+        let mut added = 0usize;
+        for name in contents.subdirs {
+            let path = job.dir.join(&*name);
+            let Some((id, newly_queued)) = queue.trie.intern_child(job.id, name) else {
+                self.too_many.store(true, Ordering::Relaxed);
+                break;
+            };
+            if newly_queued {
+                queue.jobs.push(Job { id, dir: path });
+                added += 1;
+            }
+        }
+        for target in contents.symlink_dirs {
+            let Some((id, newly_queued)) = queue.trie.intern_path(self.root, &target) else {
+                self.too_many.store(true, Ordering::Relaxed);
+                break;
+            };
+            if newly_queued {
+                queue.jobs.push(Job { id, dir: target });
+                added += 1;
+            }
+            found.symlink_edges.push((job.id, id));
+        }
+        queue.pending = queue.pending - 1 + added;
+        let wake = added > 0 || queue.pending == 0 || self.failed.load(Ordering::Relaxed);
+        drop(queue);
+        if wake {
+            self.ready.notify_all();
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -276,6 +504,7 @@ impl Walk<'_> {
         let mut contents = DirContents {
             files_size: 0,
             subdirs: Vec::new(),
+            symlink_dirs: Vec::new(),
         };
         for entry in entries {
             match entry {
@@ -309,8 +538,7 @@ impl Walk<'_> {
                 Err(err) => tracing::debug!("unable to read size of {:?}: {:?}", entry.path(), err),
             }
         } else if self.opts.follow_symlinks && file_type.is_symlink() {
-            let len = self.symlinked_file_len(&entry.path());
-            contents.files_size = contents.files_size.saturating_add(len);
+            self.visit_symlink(&entry.path(), contents);
         }
     }
 
@@ -325,25 +553,30 @@ impl Walk<'_> {
     #[inline(always)]
     fn panic_hook(&self, _name: &OsStr) {}
 
-    /// Returns the length of the file a symlink points to inside the root, as a listing
-    /// shows it, or `0` for anything else.
-    fn symlinked_file_len(&self, link: &Path) -> u64 {
+    /// Counts a symlinked file inside the root or records a symlinked directory to follow.
+    fn visit_symlink(&self, link: &Path, contents: &mut DirContents) {
         let target = match link.canonicalize() {
             Ok(target) => target,
             Err(err) => {
                 tracing::debug!("unable to resolve symlink {:?}: {:?}", link, err);
-                return 0;
+                return;
             }
         };
         if !target.starts_with(self.root) {
-            return 0;
+            return;
         }
         match fs::metadata(&target) {
-            Ok(meta) if meta.is_file() => meta.len(),
-            Ok(_) => 0,
+            Ok(meta) if meta.is_file() => {
+                contents.files_size = contents.files_size.saturating_add(meta.len());
+            }
+            Ok(meta) if meta.is_dir() => {
+                if target != self.root {
+                    contents.symlink_dirs.push(target);
+                }
+            }
+            Ok(_) => {}
             Err(err) => {
                 tracing::debug!("unable to read metadata of {:?}: {:?}", target, err);
-                0
             }
         }
     }
@@ -437,26 +670,77 @@ mod tests {
 
     #[test]
     fn dir_sizes_worker_panic_fails_the_walk_instead_of_hanging() {
-        let (tmp, root) = tree();
-        for i in 0..20 {
-            fs::create_dir_all(root.join(format!("many/d{i}"))).unwrap();
-        }
-        let (send, recv) = std::sync::mpsc::channel();
-        // A hung walk would block the test forever, so wait for it from here
-        std::thread::spawn(move || {
-            let walk = Walk {
-                panic_on: Some(OsStr::new("b")),
-                ..Walk::new(&root, OPTS)
-            };
-            let failed = run(walk, 4).is_err();
-            let _ = send.send(failed);
-        });
+        for follow_symlinks in [false, true] {
+            let (tmp, root) = tree();
+            for i in 0..20 {
+                fs::create_dir_all(root.join(format!("many/d{i}"))).unwrap();
+            }
+            let (send, recv) = std::sync::mpsc::channel();
+            // A hung walk would block the test forever, so wait for it from here
+            std::thread::spawn(move || {
+                let opts = DirSizesOpts {
+                    follow_symlinks,
+                    ..OPTS
+                };
+                let walk = Walk {
+                    panic_on: Some(OsStr::new("b")),
+                    ..Walk::new(&root, opts)
+                };
+                let failed = run(walk, 4).is_err();
+                let _ = send.send(failed);
+            });
 
-        let failed = recv
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the walk must end after a worker panics");
-        assert!(failed, "a walk that lost a worker must fail");
-        drop(tmp);
+            let failed = recv
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the walk must end after a worker panics");
+            assert!(failed, "a walk that lost a worker must fail");
+            drop(tmp);
+        }
+    }
+
+    #[test]
+    fn dir_sizes_deep_and_wide_tree_with_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        // Deep chain (60 levels)
+        let mut deep = root.join("deep");
+        for i in 0..60 {
+            deep = deep.join(format!("l{i}"));
+        }
+        write(&deep.join("leaf.bin"), 1234);
+
+        // Wide directory (> CHILD_MAP_THRESHOLD to exercise HashMap promotion)
+        let wide = root.join("wide");
+        for i in 0..40 {
+            write(&wide.join(format!("c{i:03}/f.bin")), i + 1);
+        }
+
+        #[cfg(unix)]
+        {
+            write(&root.join(".hidden/bucket/item.bin"), 500);
+            std::os::unix::fs::symlink(root.join(".hidden/bucket"), deep.join("link")).unwrap();
+        }
+
+        let opts = DirSizesOpts {
+            include_hidden: false,
+            follow_symlinks: true,
+        };
+        let tree = walk(&root, opts, MAX_WORKERS);
+        let expected_wide: u64 = (1..=40).sum();
+        assert_eq!(size(&tree, &wide), Some(expected_wide));
+        assert_eq!(size(&tree, &wide.join("c025")), Some(26));
+        #[cfg(unix)]
+        {
+            assert_eq!(size(&tree, &root.join("deep")), Some(1734));
+            assert_eq!(size(&tree, &deep), Some(1734));
+            assert_eq!(size(&tree, &root.join(".hidden")), None);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(size(&tree, &root.join("deep")), Some(1234));
+            assert_eq!(size(&tree, &deep), Some(1234));
+        }
     }
 
     #[cfg(unix)]
@@ -493,13 +777,121 @@ mod tests {
             ..OPTS
         };
         let tree = walk(&root, opts, 2);
-        // The file link counts, the directory link is counted where its target is
-        assert_eq!(size(&tree, &root.join("c")), Some(1));
+        // Both file and directory links inside root count; links outside root do not
+        assert_eq!(size(&tree, &root.join("c")), Some(101));
         assert_eq!(size(&tree, &root.join("a/b")), Some(100));
         assert_eq!(size(&tree, &root.join("c/to-b")), None);
 
         let tree = walk(&root, OPTS, 2);
         assert_eq!(size(&tree, &root.join("c")), Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_sizes_follow_symlinks_walks_targets_under_hidden_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root.join(".backing/store/data/file.bin"), 1000);
+        write(&root.join(".backing/store/data/sub/part.bin"), 500);
+        write(&root.join(".backing/store/data/.secret.txt"), 9999);
+        write(&root.join(".backing/store/unlinked/skip.bin"), 8888);
+        fs::create_dir(root.join("public")).unwrap();
+        std::os::unix::fs::symlink(root.join(".backing/store/data"), root.join("public/data"))
+            .unwrap();
+
+        let opts = DirSizesOpts {
+            include_hidden: false,
+            follow_symlinks: true,
+        };
+        for workers in [1, 4] {
+            let tree = walk(&root, opts, workers);
+            assert_eq!(size(&tree, &root.join("public")), Some(1500));
+            assert_eq!(size(&tree, &root.join(".backing/store/data")), Some(1500));
+            assert_eq!(
+                size(&tree, &root.join(".backing/store/data/sub")),
+                Some(500)
+            );
+            // Hidden ancestors are structural bridges only; unlinked hidden dirs are never walked
+            assert_eq!(size(&tree, &root.join(".backing")), None);
+            assert_eq!(size(&tree, &root.join(".backing/store")), None);
+            assert_eq!(size(&tree, &root.join(".backing/store/unlinked")), None);
+            assert_eq!(tree.len(), 3);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_sizes_follow_symlinks_handles_nested_chained_and_diamond_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root.join(".hidden/x/top.bin"), 10);
+        write(&root.join(".hidden/x/y/sub.bin"), 20);
+        write(&root.join(".hidden/z/deep.bin"), 30);
+        std::os::unix::fs::symlink(root.join(".hidden/z"), root.join(".hidden/x/y/to-z")).unwrap();
+
+        fs::create_dir(root.join("cat")).unwrap();
+        std::os::unix::fs::symlink(root.join(".hidden/x"), root.join("cat/l1")).unwrap();
+        std::os::unix::fs::symlink(root.join(".hidden/x/y"), root.join("cat/l2")).unwrap();
+        std::os::unix::fs::symlink(root.join(".hidden/x"), root.join("cat/l3")).unwrap();
+
+        let opts = DirSizesOpts {
+            include_hidden: false,
+            follow_symlinks: true,
+        };
+        for workers in [1, 4] {
+            let tree = walk(&root, opts, workers);
+            // Diamond and overlapping targets are counted once
+            assert_eq!(size(&tree, &root.join("cat")), Some(60));
+            assert_eq!(size(&tree, &root.join(".hidden/x")), Some(60));
+            assert_eq!(size(&tree, &root.join(".hidden/x/y")), Some(50));
+            assert_eq!(size(&tree, &root.join(".hidden/z")), Some(30));
+            assert_eq!(size(&tree, &root.join(".hidden")), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_sizes_mutual_symlink_cycle_terminates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root.join("x/fx.txt"), 10);
+        write(&root.join("y/fy.txt"), 20);
+        std::os::unix::fs::symlink(root.join("y"), root.join("x/to-y")).unwrap();
+        std::os::unix::fs::symlink(root.join("x"), root.join("y/to-x")).unwrap();
+
+        let opts = DirSizesOpts {
+            follow_symlinks: true,
+            ..OPTS
+        };
+        let tree = walk(&root, opts, 2);
+        assert_eq!(size(&tree, &root.join("x")), Some(30));
+        assert_eq!(size(&tree, &root.join("y")), Some(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_sizes_unreadable_symlink_target_has_no_size() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root.join(".hidden/locked/secret.txt"), 50);
+        write(&root.join("pub/ok.txt"), 7);
+        std::os::unix::fs::symlink(root.join(".hidden/locked"), root.join("pub/to-locked"))
+            .unwrap();
+        let locked = root.join(".hidden/locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&locked).is_ok();
+        let opts = DirSizesOpts {
+            follow_symlinks: true,
+            ..OPTS
+        };
+        let tree = walk(&root, opts, 2);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return;
+        }
+        assert_eq!(size(&tree, &locked), None);
+        assert_eq!(size(&tree, &root.join("pub")), Some(7));
     }
 
     #[cfg(unix)]
