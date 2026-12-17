@@ -12,6 +12,7 @@
 //! exposed.
 
 mod file;
+mod reach;
 mod tree;
 mod walk;
 

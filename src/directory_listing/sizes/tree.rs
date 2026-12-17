@@ -9,10 +9,10 @@
 //! so a directory is found with one binary search per path component and no path is stored
 //! whole: each directory costs 32 bytes plus its name, however deep it is.
 
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use super::reach;
 use crate::Result;
 
 /// Index of a node in a `DirTree`; the root is `0`.
@@ -188,8 +188,7 @@ pub(super) fn build_with_symlinks(
         }
     }
 
-    let forest = RealForest::build(&dirs);
-    let totals = compute_symlink_totals(&dirs, &forest, symlink_edges);
+    let totals = reach::totals(&dirs, symlink_edges)?;
     let (keep, child_counts) = mark_kept_nodes(&dirs);
     let children = Children::group(&dirs, &child_counts, |id| keep[id]);
     Ok(assemble_tree(
@@ -251,181 +250,6 @@ fn assemble_tree(
         nodes,
         bridge_nodes,
     }
-}
-
-/// Real filesystem forest of readable walked directories, with Euler tour intervals.
-struct RealForest {
-    parent: Vec<Option<NodeId>>,
-    tin: Vec<u32>,
-    tout: Vec<u32>,
-    tree_size: Vec<u64>,
-}
-
-impl RealForest {
-    fn build(dirs: &[WalkedDir]) -> Self {
-        let len = dirs.len();
-        let mut parent = vec![None; len];
-        let mut child_counts = vec![0u32; len];
-        for (id, dir) in dirs.iter().enumerate().skip(1) {
-            if dir.own_size.is_none() {
-                continue;
-            }
-            let p = dir.parent as usize;
-            if is_readable(p, dirs) {
-                parent[id] = Some(dir.parent);
-                child_counts[p] += 1;
-            }
-        }
-
-        let (offsets, children) = build_csr(len, &child_counts, |id| parent[id]);
-
-        let mut tin = vec![0u32; len];
-        let mut tout = vec![0u32; len];
-        let mut tree_size = vec![0u64; len];
-        let mut timer: u32 = 0;
-        let mut stack: Vec<(NodeId, bool)> = Vec::new();
-
-        for (id, p) in parent.iter().enumerate() {
-            if !is_readable(id, dirs) || p.is_some() {
-                continue;
-            }
-            stack.push((id as NodeId, true));
-            while let Some((u, entering)) = stack.pop() {
-                let u_idx = u as usize;
-                let range = offsets[u_idx] as usize..offsets[u_idx + 1] as usize;
-                if entering {
-                    tin[u_idx] = timer;
-                    timer += 1;
-                    stack.push((u, false));
-                    for &child in &children[range] {
-                        stack.push((child, true));
-                    }
-                } else {
-                    let mut sum = dirs[u_idx].own_size.unwrap_or(0);
-                    for &child in &children[range] {
-                        sum = sum.saturating_add(tree_size[child as usize]);
-                    }
-                    tree_size[u_idx] = sum;
-                    tout[u_idx] = timer;
-                }
-            }
-        }
-
-        Self {
-            parent,
-            tin,
-            tout,
-            tree_size,
-        }
-    }
-}
-
-fn is_readable(id: usize, dirs: &[WalkedDir]) -> bool {
-    id == 0 || dirs[id].own_size.is_some()
-}
-
-/// Returns whether `ancestor` is `node` or a filesystem ancestor of `node`.
-///
-/// Relies on every directory having `parent < id`, which guarantees termination.
-fn is_fs_ancestor(dirs: &[WalkedDir], ancestor: NodeId, mut node: NodeId) -> bool {
-    loop {
-        if node == ancestor {
-            return true;
-        }
-        if node == 0 {
-            return false;
-        }
-        node = dirs[node as usize].parent;
-    }
-}
-
-/// Computes each readable directory's recursive size across both real subtrees and symlinks.
-fn compute_symlink_totals(
-    dirs: &[WalkedDir],
-    forest: &RealForest,
-    symlink_edges: &[(NodeId, NodeId)],
-) -> Vec<u64> {
-    let mut edges: Vec<(u32, NodeId)> = Vec::new();
-    let mut affected = vec![false; dirs.len()];
-
-    for &(from, to) in symlink_edges {
-        let from_idx = from as usize;
-        let to_idx = to as usize;
-        if to == 0 || from_idx >= dirs.len() || to_idx >= dirs.len() {
-            continue;
-        }
-        if !is_readable(from_idx, dirs) || dirs[to_idx].own_size.is_none() {
-            continue;
-        }
-        // Skip links back to a directory itself or its filesystem ancestors
-        if is_fs_ancestor(dirs, to, from) {
-            continue;
-        }
-        edges.push((forest.tin[from_idx], to));
-        let mut cur = Some(from);
-        while let Some(c) = cur {
-            let c_idx = c as usize;
-            if affected[c_idx] {
-                break;
-            }
-            affected[c_idx] = true;
-            cur = forest.parent[c_idx];
-        }
-    }
-
-    let mut totals = forest.tree_size.clone();
-    if edges.is_empty() {
-        return totals;
-    }
-    edges.sort_unstable();
-    edges.dedup();
-
-    let mut visited: HashSet<NodeId> = HashSet::new();
-    let mut worklist: Vec<NodeId> = Vec::new();
-    let mut intervals: Vec<(u32, u32, u64)> = Vec::new();
-
-    for (v, is_affected) in affected.into_iter().enumerate() {
-        if !is_affected {
-            continue;
-        }
-        visited.clear();
-        worklist.clear();
-        intervals.clear();
-
-        let v_id = v as NodeId;
-        visited.insert(v_id);
-        worklist.push(v_id);
-
-        while let Some(w) = worklist.pop() {
-            let w_idx = w as usize;
-            let lo = forest.tin[w_idx];
-            let hi = forest.tout[w_idx];
-            intervals.push((lo, hi, forest.tree_size[w_idx]));
-
-            let start = edges.partition_point(|&(tin_u, _)| tin_u < lo);
-            let end = edges.partition_point(|&(tin_u, _)| tin_u < hi);
-            for &(_, target) in &edges[start..end] {
-                if visited.insert(target) {
-                    worklist.push(target);
-                }
-            }
-        }
-
-        intervals.sort_unstable_by_key(|&(lo, _, _)| lo);
-        let mut sum = 0u64;
-        let mut covered_end = 0u32;
-        for &(lo, hi, size) in &intervals {
-            if hi <= covered_end {
-                continue;
-            }
-            debug_assert!(lo >= covered_end);
-            sum = sum.saturating_add(size);
-            covered_end = hi;
-        }
-        totals[v] = sum;
-    }
-
-    totals
 }
 
 /// Builds a compressed-sparse-row child table from `parent_of(id)` for `id in 1..len`.
