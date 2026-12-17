@@ -32,7 +32,7 @@ fn dir_sizes_get_benchmark(c: &mut Criterion) {
     ];
     for (name, dir) in &dirs {
         c.bench_with_input(BenchmarkId::new("dir_sizes_get", name), dir, |b, dir| {
-            b.iter(|| sizes.get(dir))
+            b.iter(|| sizes.get(&root, dir))
         });
     }
 

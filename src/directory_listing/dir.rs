@@ -93,7 +93,7 @@ pub(crate) fn read_dir_entries(mut opt: DirEntryOpts<'_>) -> Result<Response<Bod
     let mut root_path_abs: Option<std::path::PathBuf> = None;
     let (entries_hint, _) = opt.dir_reader.size_hint();
     let mut file_entries: Vec<FileEntry> = Vec::with_capacity(entries_hint);
-    let dir_sizes = ListingSizes::new(opt.sizes, opt.dir_path);
+    let dir_sizes = ListingSizes::new(opt.sizes, opt.root_path, opt.dir_path);
 
     for dir_entry in opt.dir_reader {
         let dir_entry = dir_entry.with_context(|| "unable to read directory entry")?;

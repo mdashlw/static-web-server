@@ -399,17 +399,16 @@ impl SizeIndex {
         &self.trees
     }
 
-    /// Returns the tree and node of the canonical directory `dir`.
-    pub(super) fn find(&self, dir: &Path) -> Option<(&DirTree, NodeId)> {
-        self.trees
-            .iter()
-            .find_map(|tree| Some((tree, tree.find(dir)?)))
+    /// Returns the position of the tree of the canonical root directory `root`.
+    pub(super) fn position(&self, root: &Path) -> Option<usize> {
+        self.trees.iter().position(|tree| tree.root() == root)
     }
 
-    /// Returns the size of the canonical directory `dir`, `None` for a root.
-    pub(super) fn size(&self, dir: &Path) -> Option<u64> {
-        let (tree, node) = self.find(dir)?;
-        tree.size(node)
+    /// Returns the size of the canonical directory `dir` below the canonical root directory
+    /// `root`, `None` for `root` itself.
+    pub(super) fn size(&self, root: &Path, dir: &Path) -> Option<u64> {
+        let tree = self.trees.get(self.position(root)?)?;
+        tree.size(tree.find(dir)?)
     }
 
     pub(super) fn is_empty(&self) -> bool {

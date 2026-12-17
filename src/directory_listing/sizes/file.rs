@@ -285,7 +285,7 @@ mod tests {
             buf.truncate(cut.index(buf.len() + 1));
             if let Ok(Some(index)) = decode(&mut buf.as_slice(), &key) {
                 // A file that still decodes gives a tree that can be searched
-                let _ = index.size(Path::new("/srv/www/a/spécial dir"));
+                let _ = index.size(Path::new("/srv/www"), Path::new("/srv/www/a/spécial dir"));
                 let _ = index.len();
             }
         }
@@ -304,7 +304,7 @@ mod tests {
             let decoded = decode(&mut buf.as_slice(), &key).unwrap().unwrap();
             prop_assert_eq!(decoded.len(), expected.len());
             for (path, size) in expected {
-                prop_assert_eq!(decoded.size(&path), Some(size));
+                prop_assert_eq!(decoded.size(&roots[0], &path), Some(size));
             }
         }
     }
@@ -345,13 +345,16 @@ mod tests {
     }
 
     fn assert_sample(index: &SizeIndex) {
-        assert_eq!(index.size(Path::new("/srv/www/a")), Some(u64::MAX));
+        let www = Path::new("/srv/www");
+        assert_eq!(index.size(www, Path::new("/srv/www/a")), Some(u64::MAX));
         assert_eq!(
-            index.size(Path::new("/srv/www/a/spécial dir")),
+            index.size(www, Path::new("/srv/www/a/spécial dir")),
             Some(u64::MAX - 42)
         );
-        assert_eq!(index.size(Path::new("/srv/other/b")), Some(0));
-        assert_eq!(index.size(Path::new("/srv/www")), None);
+        let other = Path::new("/srv/other");
+        assert_eq!(index.size(other, Path::new("/srv/other/b")), Some(0));
+        assert_eq!(index.size(www, www), None);
+        assert_eq!(index.size(other, Path::new("/srv/www/a")), None);
         assert_eq!(index.len(), 3);
     }
 
@@ -504,10 +507,13 @@ mod tests {
         let index = SizeIndex::new(vec![tree]);
         let buf = encoded(&key, &index);
         let decoded = decode(&mut buf.as_slice(), &key).unwrap().unwrap();
-        assert_eq!(decoded.size(&root.join("public")), Some(1500));
-        assert_eq!(decoded.size(&root.join(".backing/store/data")), Some(1500));
-        assert_eq!(decoded.size(&root.join(".backing")), None);
-        assert_eq!(decoded.size(&root.join(".backing/store")), None);
+        assert_eq!(decoded.size(&root, &root.join("public")), Some(1500));
+        assert_eq!(
+            decoded.size(&root, &root.join(".backing/store/data")),
+            Some(1500)
+        );
+        assert_eq!(decoded.size(&root, &root.join(".backing")), None);
+        assert_eq!(decoded.size(&root, &root.join(".backing/store")), None);
         assert_eq!(decoded.len(), 2);
     }
 

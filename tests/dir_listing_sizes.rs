@@ -260,8 +260,11 @@ mod tests {
 
         // Bridge ancestors expose no size through `DirSizes::get` either
         let canonical = root.canonicalize().unwrap();
-        assert_eq!(sizes.get(&canonical.join(".backing")), None);
-        assert_eq!(sizes.get(&canonical.join(".backing/store")), None);
+        assert_eq!(sizes.get(&canonical, &canonical.join(".backing")), None);
+        assert_eq!(
+            sizes.get(&canonical, &canonical.join(".backing/store")),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -285,5 +288,23 @@ mod tests {
         let entries = json_listing(&base_path, "/", None, Some(&sizes)).await;
         assert_eq!(entry(&entries, "docs"), Some(1536));
         assert_eq!(entry(&entries, "bundle"), Some(512));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dir_listing_sizes_nested_root_lists_its_own_sizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let site = root.join("site");
+        write(&root.join("shared/s.bin"), 100);
+        fs::create_dir_all(site.join("z")).unwrap();
+        std::os::unix::fs::symlink(root.join("shared"), site.join("z/to-shared")).unwrap();
+        let sizes = DirSizes::compute(&[root.clone(), site.clone()], OPTS).unwrap();
+
+        let entries = json_listing(&root, "/site/", None, Some(&sizes)).await;
+        assert_eq!(entry(&entries, "z"), Some(100));
+        // Served as a root of its own, `site` refuses the link that leaves it
+        let entries = json_listing(&site, "/", None, Some(&sizes)).await;
+        assert_eq!(entry(&entries, "z"), Some(0));
     }
 }

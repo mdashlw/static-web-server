@@ -488,7 +488,8 @@ pub struct General {
     /// Show the recursive size of directories in directory listings, cached in this binary file.
     /// On startup, a background worker loads the file and then computes the sizes of all
     /// directories under the root and virtual host roots (the roots themselves excluded),
-    /// replacing the file when done. Until the first computation ends, directories without a
+    /// replacing the file when done. Each root is walked on its own, so a virtual host root
+    /// inside another root is read twice. Until the first computation ends, directories without a
     /// cached size show none. Sizes are not updated while the server runs. With
     /// `--follow-symlinks`, symlinks to directories inside the root are followed (including
     /// targets under hidden directories), counted in their parent's size, and show the size of
