@@ -12,8 +12,15 @@
 //! Directories that reach each other share one size. A group of them with a single successor
 //! adds its own weight to the successor's size, so chains cost one step each; only a group
 //! with several successors searches what it reaches, which is what keeps the count exact.
+//!
+//! A file reached through symlinks is a node of its own, so it is counted once however many
+//! links reach it. When its directory counts it too, the file moves out of the directory's
+//! own size into that node, which the directory then reaches.
 
-use super::tree::{NodeId, WalkedDir};
+use std::collections::HashMap;
+use std::ffi::OsStr;
+
+use super::tree::{FileLink, NodeId, WalkedDir};
 use crate::Result;
 
 /// Marks a node or group not assigned yet.
@@ -23,28 +30,35 @@ const NONE: u32 = u32::MAX;
 ///
 /// `links` are symlinks `(from, to)` between walk ids. A link from an unreadable directory, to
 /// an unreadable directory or the root, or to the directory itself or one of its filesystem
-/// ancestors is ignored. Every parent must have a lower id than its children. Unreadable
-/// directories get `0`.
-pub(super) fn totals(dirs: &[WalkedDir], links: &[(NodeId, NodeId)]) -> Result<Vec<u64>> {
-    let forest = Forest::new(dirs);
+/// ancestors is ignored, and so is a link to a file from an unreadable directory. Every parent
+/// must have a lower id than its children. Unreadable directories get `0`.
+pub(super) fn totals(
+    dirs: &[WalkedDir],
+    links: &[(NodeId, NodeId)],
+    file_links: &[FileLink],
+) -> Result<Vec<u64>> {
+    let mut forest = Forest::new(dirs);
     let links = valid_links(dirs, links);
+    let files = Files::new(dirs, file_links, &mut forest);
     // Node ids and edge offsets are `u32`, with `NONE` kept free
-    if dirs.len().saturating_add(links.len()) >= NONE as usize {
+    let edge_count = dirs.len() + links.len() + files.edges.len();
+    if dirs.len() + files.lens.len() >= NONE as usize || edge_count >= NONE as usize {
         bail!("more than {} directories and symlinks", NONE - 1);
     }
     let mut totals = forest.subtree_sizes();
-    if links.is_empty() {
+    if links.is_empty() && files.edges.is_empty() {
         return Ok(totals);
     }
 
-    let affected = forest.with_ancestors(links.iter().map(|&(from, _)| from));
+    let sources = links.iter().chain(&files.edges).map(|&(from, _)| from);
+    let affected = forest.with_ancestors(sources);
     let relevant = forest.with_ancestors(
         links
             .iter()
             .map(|&(_, to)| to)
             .chain((0..dirs.len()).filter(|&id| affected[id])),
     );
-    let graph = Graph::new(&forest, &totals, &relevant, &links);
+    let graph = Graph::new(&forest, &totals, &relevant, &links, &files);
     let groups = Groups::new(&graph, (0..dirs.len()).filter(|&id| affected[id]));
     let group_totals = groups.totals(&affected);
     for (id, total) in totals.iter_mut().enumerate() {
@@ -90,6 +104,40 @@ fn is_fs_ancestor(dirs: &[WalkedDir], ancestor: usize, mut id: usize) -> bool {
             return false;
         }
         id = dirs[id].parent as usize;
+    }
+}
+
+/// Distinct target files of the symlinks to files, and the directories that reach them.
+struct Files {
+    lens: Vec<u64>,
+    /// `(dir, file)` for every readable directory that links to `file` or counts it.
+    edges: Vec<(usize, usize)>,
+}
+
+impl Files {
+    /// Collects the target files, taking each one out of the own size of a directory that
+    /// counts it.
+    fn new(dirs: &[WalkedDir], file_links: &[FileLink], forest: &mut Forest) -> Self {
+        let mut index: HashMap<(NodeId, &OsStr), usize> = HashMap::new();
+        let mut lens = Vec::new();
+        let mut edges = Vec::new();
+        for link in file_links {
+            let (from, dir) = (link.from as usize, link.dir as usize);
+            if from >= dirs.len() || dir >= dirs.len() || !is_readable(dirs, from) {
+                continue;
+            }
+            let file = *index.entry((link.dir, &link.name)).or_insert_with(|| {
+                let file = lens.len();
+                lens.push(link.len);
+                if link.is_counted_in_dir && is_readable(dirs, dir) {
+                    forest.own_size[dir] = forest.own_size[dir].saturating_sub(link.len);
+                    edges.push((dir, file));
+                }
+                file
+            });
+            edges.push((from, file));
+        }
+        Self { lens, edges }
     }
 }
 
@@ -147,15 +195,17 @@ struct Graph {
 }
 
 impl Graph {
-    /// Links every relevant directory to its relevant subdirectories and its link targets.
+    /// Links every relevant directory to its relevant subdirectories, its link targets and
+    /// the files it reaches, which follow the directories as nodes.
     ///
     /// A relevant directory weighs its own size plus the subtrees of its other subdirectories,
-    /// which hold no link and no link target.
+    /// which hold no link and no link target; a file weighs its length.
     fn new(
         forest: &Forest,
         subtree_sizes: &[u64],
         relevant: &[bool],
         links: &[(usize, usize)],
+        files: &Files,
     ) -> Self {
         let mut weight = vec![0; relevant.len()];
         let mut edges = Vec::with_capacity(links.len());
@@ -173,7 +223,15 @@ impl Graph {
             }
         }
         edges.extend_from_slice(links);
-        let (offsets, edges) = to_csr(relevant.len(), &mut edges);
+        let dir_count = relevant.len();
+        edges.extend(
+            files
+                .edges
+                .iter()
+                .map(|&(dir, file)| (dir, dir_count + file)),
+        );
+        weight.extend_from_slice(&files.lens);
+        let (offsets, edges) = to_csr(weight.len(), &mut edges);
         Self {
             offsets,
             edges,

@@ -145,6 +145,20 @@ pub(super) struct WalkedDir {
     pub(super) own_size: Option<u64>,
 }
 
+/// A symlink to a regular file inside the root, found by the walk.
+#[derive(Debug)]
+pub(super) struct FileLink {
+    /// Walk id of the directory holding the symlink.
+    pub(super) from: NodeId,
+    /// Walk id of the directory holding the target file.
+    pub(super) dir: NodeId,
+    /// File name of the target in `dir`.
+    pub(super) name: Box<OsStr>,
+    pub(super) len: u64,
+    /// Whether reading `dir` counts the target in its own size, which hidden files are not.
+    pub(super) is_counted_in_dir: bool,
+}
+
 /// Builds the tree of `root` from the walked directories, indexed by walk id.
 ///
 /// Id `0` is the root. A directory that couldn't be read is left out, root aside. Fails when a
@@ -166,17 +180,20 @@ pub(super) fn build(root: PathBuf, dirs: Vec<WalkedDir>) -> Result<DirTree> {
     ))
 }
 
-/// Builds the tree of `root` from walked directories and directory symlink edges.
+/// Builds the tree of `root` from walked directories, directory symlink edges and symlinks
+/// to files.
 ///
 /// Id `0` is `root`, and every directory's parent must have a lower id. Each directory's size
 /// sums the unique readable directories reachable from it through real subdirectories and
-/// `symlink_edges`, skipping direct links to a directory itself or its filesystem ancestors.
-/// Unwalked ancestors of readable symlink targets (such as a hidden directory holding mounted
-/// targets) are kept as bridge nodes whose own sizes stay `None`.
+/// `symlink_edges`, skipping direct links to a directory itself or its filesystem ancestors,
+/// and the unique files those directories hold or link to. Unwalked ancestors of readable
+/// symlink targets (such as a hidden directory holding mounted targets) are kept as bridge
+/// nodes whose own sizes stay `None`.
 pub(super) fn build_with_symlinks(
     root: PathBuf,
     dirs: Vec<WalkedDir>,
     symlink_edges: &[(NodeId, NodeId)],
+    file_links: &[FileLink],
 ) -> Result<DirTree> {
     if dirs.is_empty() {
         bail!("walk of {} has no root", root.display());
@@ -188,7 +205,7 @@ pub(super) fn build_with_symlinks(
         }
     }
 
-    let totals = reach::totals(&dirs, symlink_edges)?;
+    let totals = reach::totals(&dirs, symlink_edges, file_links)?;
     let (keep, child_counts) = mark_kept_nodes(&dirs);
     let children = Children::group(&dirs, &child_counts, |id| keep[id]);
     Ok(assemble_tree(
@@ -502,8 +519,10 @@ mod tests {
 
         #[test]
         fn dir_tree_with_symlinks_matches_brute_force_reachability(
-            dirs in arbitrary::walk(60),
+            mut dirs in arbitrary::walk(60),
             raw_edges in proptest::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>()), 0..40),
+            raw_files in proptest::collection::vec((any::<prop::sample::Index>(), any::<u16>(), any::<bool>()), 0..8),
+            raw_file_links in proptest::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>()), 0..30),
         ) {
             let root = PathBuf::from("/r");
             let mut paths: Vec<PathBuf> = vec![root.clone()];
@@ -514,6 +533,35 @@ mod tests {
             let edges: Vec<(NodeId, NodeId)> = raw_edges
                 .into_iter()
                 .map(|(a, b)| (a.index(dirs.len()) as NodeId, b.index(dirs.len()) as NodeId))
+                .collect();
+
+            // Target files `f{i}`: their directory, length, and whether it counts them
+            let files: Vec<(usize, u64, bool)> = raw_files
+                .into_iter()
+                .map(|(dir, len, counted)| (dir.index(dirs.len()), u64::from(len), counted))
+                .collect();
+            for &(dir, len, counted) in &files {
+                if counted && let Some(own_size) = &mut dirs[dir].own_size {
+                    *own_size += len;
+                }
+            }
+            let file_links: Vec<(usize, usize)> = if files.is_empty() {
+                Vec::new()
+            } else {
+                raw_file_links
+                    .into_iter()
+                    .map(|(from, file)| (from.index(dirs.len()), file.index(files.len())))
+                    .collect()
+            };
+            let walked_file_links: Vec<FileLink> = file_links
+                .iter()
+                .map(|&(from, file)| FileLink {
+                    from: from as NodeId,
+                    dir: files[file].0 as NodeId,
+                    name: OsStr::new(&format!("f{file}")).into(),
+                    len: files[file].1,
+                    is_counted_in_dir: files[file].2,
+                })
                 .collect();
 
             let is_readable_id = |id: usize| id == 0 || dirs[id].own_size.is_some();
@@ -537,7 +585,8 @@ mod tests {
             }
 
             let own_sizes: Vec<Option<u64>> = dirs.iter().map(|d| d.own_size).collect();
-            let tree = build_with_symlinks(root.clone(), dirs, &edges).unwrap();
+            let readable = |id: usize| id == 0 || own_sizes[id].is_some();
+            let tree = build_with_symlinks(root.clone(), dirs, &edges, &walked_file_links).unwrap();
             let readable_count = own_sizes.iter().skip(1).filter(|s| s.is_some()).count();
             prop_assert_eq!(tree.len(), readable_count);
 
@@ -558,6 +607,14 @@ mod tests {
                             seen[next] = true;
                             stack.push(next);
                         }
+                    }
+                }
+                // A linked file counts once, unless a reached directory already counts it
+                for (file, &(dir, len, counted)) in files.iter().enumerate() {
+                    let is_linked = file_links.iter().any(|&(from, f)| f == file && seen[from]);
+                    let is_counted = counted && readable(dir) && seen[dir];
+                    if is_linked && !is_counted {
+                        expected_size = expected_size.saturating_add(len);
                     }
                 }
                 prop_assert_eq!(found, Some(expected_size), "{}", paths[id].display());
@@ -689,7 +746,7 @@ mod tests {
 
         // Link deepest visible node to the hidden target, plus a link back to an ancestor
         let edges = [(depth, target_root), (target_root + depth - 1, 1)];
-        let tree = build_with_symlinks(PathBuf::from("/r"), dirs, &edges).unwrap();
+        let tree = build_with_symlinks(PathBuf::from("/r"), dirs, &edges, &[]).unwrap();
 
         let target_total = 10 + u64::from(depth - 1);
         // `target_root + depth - 1` links to `d1` (not its filesystem ancestor), so target

@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! magic    8 bytes  "SWSDSIZE"
-//! version  u32      3
+//! version  u32      4
 //! options  u8       bit 0: include hidden, bit 1: follow symlinks
 //! roots    u32 count, then each root as a path
 //! trees    one per root: u32 node count, then each node breadth-first as a name,
@@ -31,7 +31,7 @@ use super::tree::{DirTree, Node, SizeIndex};
 use crate::{Context, Result};
 
 const MAGIC: &[u8; 8] = b"SWSDSIZE";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Nodes allocated up front at most, so a corrupt count can't reserve much memory.
 const MAX_PREALLOCATED_NODES: usize = 1 << 16;
 /// Upper bound of an encoded path, far above any OS path limit, so a corrupt length fails fast.
@@ -493,6 +493,7 @@ mod tests {
                 walked(3, "data", 1500),
             ],
             &[(1, 4)],
+            &[],
         )
         .unwrap();
         let roots = vec![root.clone()];

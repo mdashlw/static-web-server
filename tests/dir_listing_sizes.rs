@@ -263,4 +263,27 @@ mod tests {
         assert_eq!(sizes.get(&canonical.join(".backing")), None);
         assert_eq!(sizes.get(&canonical.join(".backing/store")), None);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dir_listing_sizes_symlinked_file_counts_once() {
+        let tmp = fixture_root();
+        let root = tmp.path();
+        std::os::unix::fs::symlink(root.join("docs/guide.txt"), root.join("docs/guide-link"))
+            .unwrap();
+        fs::create_dir(root.join("bundle")).unwrap();
+        for name in ["a", "b"] {
+            std::os::unix::fs::symlink(
+                root.join("docs/api/ref.txt"),
+                root.join("bundle").join(name),
+            )
+            .unwrap();
+        }
+        let base_path = root.to_path_buf();
+        let sizes = compute(&base_path);
+
+        let entries = json_listing(&base_path, "/", None, Some(&sizes)).await;
+        assert_eq!(entry(&entries, "docs"), Some(1536));
+        assert_eq!(entry(&entries, "bundle"), Some(512));
+    }
 }

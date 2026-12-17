@@ -11,7 +11,8 @@
 //! the entry, so only files cost a `stat`. When `follow_symlinks` is set, symlinks to
 //! directories inside the root are followed (including targets under hidden directories),
 //! deduplicated by canonical path, and included in their parent's size without double-counting
-//! shared targets or following direct ancestor cycles.
+//! shared targets or following direct ancestor cycles. Symlinks to files inside the root are
+//! recorded by target, so a file is counted once however many links reach it.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::DirSizesOpts;
-use super::tree::{self, DirTree, NodeId, WalkedDir};
+use super::tree::{self, DirTree, FileLink, NodeId, WalkedDir};
 use crate::Result;
 
 /// Upper bound of the walk threads, which share the CPUs with the server.
@@ -124,6 +125,7 @@ fn build_with_symlinks(walk: Walk<'_>, found: Vec<Found>) -> Result<DirTree> {
         .trie;
     let mut dirs = trie.into_walked_dirs();
     let mut symlink_edges = Vec::new();
+    let mut file_links = Vec::new();
     for found in found {
         for (id, size) in found.sizes {
             if let Some(slot) = dirs.get_mut(id as usize) {
@@ -131,8 +133,9 @@ fn build_with_symlinks(walk: Walk<'_>, found: Vec<Found>) -> Result<DirTree> {
             }
         }
         symlink_edges.extend(found.symlink_edges);
+        file_links.extend(found.file_links);
     }
-    tree::build_with_symlinks(root.to_path_buf(), dirs, &symlink_edges)
+    tree::build_with_symlinks(root.to_path_buf(), dirs, &symlink_edges, &file_links)
 }
 
 struct Job {
@@ -242,39 +245,32 @@ impl PathTrie {
         Some((id, true))
     }
 
-    /// Interns a canonical symlink target path under `root`, creating unqueued bridge nodes
-    /// for missing intermediate ancestors and marking the target itself queued.
+    /// Interns a canonical directory path under `root`, creating unqueued bridge nodes for
+    /// missing ancestors, and marks the directory itself queued when `queue` is set.
     ///
-    /// Returns `(id, newly_queued)`, or `None` when the node limit is reached or the path
-    /// is not a canonical descendant of `root`.
-    fn intern_path(&mut self, root: &Path, target: &Path) -> Option<(NodeId, bool)> {
-        let Ok(rel) = target.strip_prefix(root) else {
+    /// Returns `(id, newly_queued)`, `(0, false)` for `root` itself or a path that is not a
+    /// canonical descendant of `root`, or `None` when the node limit is reached.
+    fn intern_path(&mut self, root: &Path, dir: &Path, queue: bool) -> Option<(NodeId, bool)> {
+        let Ok(rel) = dir.strip_prefix(root) else {
             return Some((0, false));
         };
         let mut cur: NodeId = 0;
-        let mut components = rel.components().peekable();
-        while let Some(component) = components.next() {
+        for component in rel.components() {
             let Component::Normal(name) = component else {
                 return Some((0, false));
             };
-            let is_leaf = components.peek().is_none();
-            if let Some(existing) = self.find_child(cur, name) {
-                cur = existing;
-                if is_leaf {
-                    let slot = &mut self.nodes[cur as usize];
-                    let newly_queued = !slot.queued;
-                    slot.queued = true;
-                    return Some((cur, newly_queued));
-                }
-            } else {
-                let id = self.insert_child(cur, name.into(), is_leaf)?;
-                cur = id;
-                if is_leaf {
-                    return Some((id, true));
-                }
-            }
+            cur = match self.find_child(cur, name) {
+                Some(id) => id,
+                None => self.insert_child(cur, name.into(), false)?,
+            };
         }
-        Some((0, false))
+        if !queue || cur == 0 {
+            return Some((cur, false));
+        }
+        let slot = &mut self.nodes[cur as usize];
+        let newly_queued = !slot.queued;
+        slot.queued = true;
+        Some((cur, newly_queued))
     }
 
     /// Moves all nodes into `WalkedDir` entries, dropping the child lookup tables.
@@ -291,13 +287,14 @@ impl PathTrie {
     }
 }
 
-/// What one worker found: directories by walk id, sizes of each directory read, and
-/// symlink-to-directory edges `(from, target)` when following symlinks.
+/// What one worker found: directories by walk id, sizes of each directory read, and, when
+/// following symlinks, symlink-to-directory edges `(from, target)` and symlinks to files.
 #[derive(Default)]
 struct Found {
     dirs: Vec<(NodeId, FoundDir)>,
     sizes: Vec<(NodeId, u64)>,
     symlink_edges: Vec<(NodeId, NodeId)>,
+    file_links: Vec<FileLink>,
 }
 
 struct FoundDir {
@@ -310,6 +307,8 @@ struct DirContents {
     files_size: u64,
     subdirs: Vec<Box<OsStr>>,
     symlink_dirs: Vec<PathBuf>,
+    /// Canonical targets of symlinks to files, with their lengths.
+    symlink_files: Vec<(PathBuf, u64)>,
 }
 
 /// Finishes a job when dropped, so a worker that panics mid-directory still releases it and
@@ -461,7 +460,7 @@ impl Walk<'_> {
             }
         }
         for target in contents.symlink_dirs {
-            let Some((id, newly_queued)) = queue.trie.intern_path(self.root, &target) else {
+            let Some((id, newly_queued)) = queue.trie.intern_path(self.root, &target, true) else {
                 self.too_many.store(true, Ordering::Relaxed);
                 break;
             };
@@ -470,6 +469,22 @@ impl Walk<'_> {
                 added += 1;
             }
             found.symlink_edges.push((job.id, id));
+        }
+        for (target, len) in contents.symlink_files {
+            let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+                continue;
+            };
+            let Some((dir, _)) = queue.trie.intern_path(self.root, dir, false) else {
+                self.too_many.store(true, Ordering::Relaxed);
+                break;
+            };
+            found.file_links.push(FileLink {
+                from: job.id,
+                dir,
+                name: name.into(),
+                len,
+                is_counted_in_dir: self.opts.include_hidden || !is_hidden(name),
+            });
         }
         queue.pending = queue.pending - 1 + added;
         let wake = added > 0 || queue.pending == 0 || self.failed.load(Ordering::Relaxed);
@@ -505,6 +520,7 @@ impl Walk<'_> {
             files_size: 0,
             subdirs: Vec::new(),
             symlink_dirs: Vec::new(),
+            symlink_files: Vec::new(),
         };
         for entry in entries {
             match entry {
@@ -518,7 +534,7 @@ impl Walk<'_> {
     fn visit(&self, entry: &DirEntry, contents: &mut DirContents) {
         let name = entry.file_name();
         self.panic_hook(&name);
-        if !self.opts.include_hidden && name.as_encoded_bytes().first() == Some(&b'.') {
+        if !self.opts.include_hidden && is_hidden(&name) {
             return;
         }
         // From the directory entry itself on most file systems, without a `stat`
@@ -553,7 +569,7 @@ impl Walk<'_> {
     #[inline(always)]
     fn panic_hook(&self, _name: &OsStr) {}
 
-    /// Counts a symlinked file inside the root or records a symlinked directory to follow.
+    /// Records the target of a symlink to a file or directory inside the root.
     fn visit_symlink(&self, link: &Path, contents: &mut DirContents) {
         let target = match link.canonicalize() {
             Ok(target) => target,
@@ -567,7 +583,7 @@ impl Walk<'_> {
         }
         match fs::metadata(&target) {
             Ok(meta) if meta.is_file() => {
-                contents.files_size = contents.files_size.saturating_add(meta.len());
+                contents.symlink_files.push((target, meta.len()));
             }
             Ok(meta) if meta.is_dir() => {
                 if target != self.root {
@@ -580,6 +596,11 @@ impl Walk<'_> {
             }
         }
     }
+}
+
+/// Returns whether `name` is a dotfile, which is left out unless hidden files are included.
+fn is_hidden(name: &OsStr) -> bool {
+    name.as_encoded_bytes().first() == Some(&b'.')
 }
 
 #[cfg(test)]
@@ -908,5 +929,46 @@ mod tests {
         let tree = walk(&root, opts, 2);
         assert_eq!(size(&tree, &root.join("a")), Some(110));
         assert_eq!(size(&tree, &root.join("a/b")), Some(100));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_sizes_follow_symlinks_counts_each_linked_file_once() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root.join("d/sub/f.bin"), 10);
+        symlink(root.join("d/sub/f.bin"), root.join("d/to-f")).unwrap();
+        write(&root.join("files/x.bin"), 7);
+        fs::create_dir_all(root.join("p/a")).unwrap();
+        fs::create_dir_all(root.join("p/b")).unwrap();
+        symlink(root.join("files/x.bin"), root.join("p/a/to-x")).unwrap();
+        symlink(root.join("files/x.bin"), root.join("p/b/to-x")).unwrap();
+        symlink(root.join("files/x.bin"), root.join("p/b/again")).unwrap();
+        write(&root.join(".store/secret.bin"), 5);
+        fs::create_dir_all(root.join("g/sub")).unwrap();
+        symlink(root.join(".store/secret.bin"), root.join("g/to-secret")).unwrap();
+        symlink(root.join(".store/secret.bin"), root.join("g/sub/to-secret")).unwrap();
+        write(&root.join("h/.dot"), 3);
+        symlink(root.join("h/.dot"), root.join("h/to-dot")).unwrap();
+
+        let opts = DirSizesOpts {
+            follow_symlinks: true,
+            ..OPTS
+        };
+        for workers in [1, 4] {
+            let tree = walk(&root, opts, workers);
+            // A link to a file the directory already holds adds nothing
+            assert_eq!(size(&tree, &root.join("d")), Some(10));
+            assert_eq!(size(&tree, &root.join("d/sub")), Some(10));
+            // Links to one file from several directories count it once in their parent
+            assert_eq!(size(&tree, &root.join("p/b")), Some(7));
+            assert_eq!(size(&tree, &root.join("p")), Some(7));
+            // Files under a hidden directory that is never walked
+            assert_eq!(size(&tree, &root.join("g")), Some(5));
+            assert_eq!(size(&tree, &root.join("g/sub")), Some(5));
+            // A hidden file is not counted by its directory, only through the link
+            assert_eq!(size(&tree, &root.join("h")), Some(3));
+        }
     }
 }
