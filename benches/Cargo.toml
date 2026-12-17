@@ -52,3 +52,8 @@ harness = false
 name = "dir_listing_sizes"
 path = "dir_listing_sizes.rs"
 harness = false
+
+[[bench]]
+name = "security_trusted_proxy"
+path = "security_trusted_proxy.rs"
+harness = false

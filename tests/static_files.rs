@@ -54,6 +54,17 @@ mod tests {
         Method::TRACE,
     ];
 
+    /// Asserts that `res` is the `200` reply to a `HEAD` for the whole file of content `buf`:
+    /// range handling is defined for `GET` only (RFC 9110, section 14.2).
+    async fn assert_range_ignored(res: hyper::Response<static_web_server::body::Body>, buf: &[u8]) {
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-length"], buf.len().to_string());
+        assert_eq!(res.headers()["accept-ranges"], "bytes");
+        assert_eq!(res.headers().get("content-range"), None);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        assert!(body.is_empty());
+    }
+
     #[tokio::test]
     async fn handle_file() {
         let result = static_files::handle(&HandleOpts {
@@ -161,7 +172,7 @@ mod tests {
             .expect("unexpected bytes error during `body` conversion")
             .to_bytes();
 
-        assert_eq!(body, buf);
+        assert!(body.is_empty());
     }
 
     #[tokio::test]
@@ -664,7 +675,11 @@ mod tests {
                         .await
                         .expect("unexpected bytes error during `body` conversion")
                         .to_bytes();
-                    assert_eq!(body, buf);
+                    if method.is_head() {
+                        assert!(body.is_empty());
+                    } else {
+                        assert_eq!(body, buf);
+                    }
                     assert_eq!(res1.headers()["content-length"], buf.len().to_string());
                 }
                 Err(_) => {
@@ -919,7 +934,11 @@ mod tests {
                             .expect("unexpected bytes error during `body` conversion")
                             .to_bytes();
 
-                        assert_eq!(body, buf);
+                        if method.is_head() {
+                            assert!(body.is_empty());
+                        } else {
+                            assert_eq!(body, buf);
+                        }
                     }
                     _ => {
                         panic!("unexpected response for method {}", method.as_str())
@@ -1070,6 +1089,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 206);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1131,6 +1154,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 206);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1192,6 +1219,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 206);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1305,6 +1336,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 206);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1369,6 +1404,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 206);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1430,6 +1469,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 416);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1491,6 +1534,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 416);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1555,6 +1602,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 200);
                     assert!(res.headers().get("content-length").is_some());
                     let body = res
@@ -1609,6 +1660,11 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        let buf = fs::read(root_dir().join("index.htm")).unwrap();
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 416);
                 }
                 Err(_) => {
@@ -1659,6 +1715,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 206);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1727,6 +1787,10 @@ mod tests {
             {
                 Ok(result) => {
                     let res = result.resp;
+                    if method.is_head() {
+                        assert_range_ignored(res, &buf).await;
+                        continue;
+                    }
                     assert_eq!(res.status(), 206);
                     assert_eq!(
                         res.headers()["content-range"],
@@ -1851,7 +1915,11 @@ mod tests {
                 .expect("unexpected bytes error during `body` conversion")
                 .to_bytes();
 
-            assert_eq!(body, buf);
+            if method.is_head() {
+                assert!(body.is_empty());
+            } else {
+                assert_eq!(body, buf);
+            }
         }
     }
 
@@ -1947,7 +2015,11 @@ mod tests {
                         .await
                         .expect("unexpected bytes error during `body` conversion")
                         .to_bytes();
-                    assert_eq!(body, &buf);
+                    if method.is_head() {
+                        assert!(body.is_empty());
+                    } else {
+                        assert_eq!(body, &buf);
+                    }
                 }
                 Err(_) => {
                     panic!("expected a normal response rather than a status error")

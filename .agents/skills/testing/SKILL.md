@@ -66,7 +66,7 @@ async fn compression_static_serves_brotli_variant() {
 ### Fixture Helpers (`src/testing.rs`)
 
 - `fixture_settings(path)` loads `tests/fixtures/<path>` through the real parser (`Settings::get_unparsed`), so TOML `[general]` overrides CLI defaults as in production
-- `fixture_req_handler_opts(general, advanced)` copies most `General` fields but **hard-codes** `cors: None`, `page_fallback: vec![]`, `memory_cache: None`. To test those, set the fields on the returned `RequestHandlerOpts` or call the module's `init()` first
+- `fixture_req_handler_opts(general, advanced)` copies most `General` fields but **hard-codes** `cors: None` and `memory_cache: None`. To test those, set the fields on the returned `RequestHandlerOpts` or call the module's `init()` first. The fallback page goes through `fallback_page::init`, so `page-fallback` in the fixture TOML works as at startup
 - It does not run `server/opts.rs`, so `init()` side effects (compiled CORS, cache store, loaded error pages) are absent unless the test performs them
 - A new `RequestHandlerOpts` field must be mapped here or the crate fails to compile
 
@@ -123,7 +123,7 @@ tests/toml/      sws.toml, memory_cache.toml
 
 ## Property Tests and Fuzzing
 
-- `proptest` is used in `logger/access/render.rs`, `logger/addr.rs`, `logger/trace_context/traceparent.rs`, `cors.rs`, `fs/path.rs`, `url_rules/` (host, destination), `markdown.rs`, `response/range.rs`, `exts/headers/quality_value.rs`, `directory_listing/download.rs`. Add one for any new parser of untrusted input
+- `proptest` is used in `logger/access/render.rs`, `logger/addr.rs`, `logger/trace_context/traceparent.rs`, `cors.rs`, `fs/path.rs`, `url_rules/` (host, destination), `negotiation/` (variant lookup, markdown), `response/range.rs`, `exts/headers/quality_value.rs`, `directory_listing/download.rs`. Add one for any new parser of untrusted input
 - Shrunk failures persist under `proptest-regressions/`; commit them with the fix
 - Fuzz targets: `fuzz/src/{static_files,content_disposition,cors_origin,redirect_placeholders}.rs`; `cargo +nightly fuzz run <target>` from the repo root
 

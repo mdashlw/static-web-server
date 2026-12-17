@@ -6,14 +6,16 @@
 //! Options shared by the request handler and the feature modules it runs.
 //!
 
+use crate::{
+    cors,
+    logger::AccessLogFormat,
+    settings::{Advanced, trusted_proxy::TrustedProxy},
+};
 use hyper::StatusCode;
 use std::{
-    net::IpAddr,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
 };
-
-use crate::{cors, logger::AccessLogFormat, settings::Advanced};
 
 #[cfg(feature = "directory-listing")]
 use crate::{directory_listing::DirSizes, settings::file::DirListFmt};
@@ -100,6 +102,11 @@ pub struct RequestHandlerOpts {
     #[cfg(feature = "fallback-page")]
     #[cfg_attr(docsrs, doc(cfg(feature = "fallback-page")))]
     pub page_fallback: Vec<u8>,
+    /// Path of the fallback page under the root, like `/index.html`, that custom headers
+    /// match it by. `None` when the fallback page is off.
+    #[cfg(feature = "fallback-page")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "fallback-page")))]
+    pub page_fallback_uri_path: Option<String>,
     /// Basic auth feature.
     #[cfg(feature = "basic-auth")]
     #[cfg_attr(docsrs, doc(cfg(feature = "basic-auth")))]
@@ -109,14 +116,17 @@ pub struct RequestHandlerOpts {
     /// Compiled access log format.
     pub access_log_format: Option<AccessLogFormat>,
     /// Log remote address feature.
+    /// Without `access_log_format`, the `response` line logs it as `network.peer.address`, and as `client.address` unless a proxy header gives the client.
     pub log_remote_address: bool,
     /// Log the X-Real-IP header.
+    /// Without `access_log_format`, the `response` line logs it as `client.address`, unless `log_forwarded_for` gives one.
     pub log_x_real_ip: bool,
     /// Log the client address from the X-Forwarded-For header,
     /// the rightmost address not in `trusted_proxies`. Entries must be bare IP addresses.
+    /// Without `access_log_format`, the `response` line logs it as `client.address`.
     pub log_forwarded_for: bool,
-    /// Proxy IPs (exact, no ranges) to log the X-Real-IP and X-Forwarded-For headers from, none if empty.
-    pub trusted_proxies: Vec<IpAddr>,
+    /// Proxy IP addresses and CIDR networks to log the X-Real-IP and X-Forwarded-For headers from, none if empty.
+    pub trusted_proxies: Vec<TrustedProxy>,
     /// Log the trace context of the `traceparent` header.
     pub log_trace_context: bool,
     /// Redirect trailing slash feature.
@@ -129,6 +139,8 @@ pub struct RequestHandlerOpts {
     pub use_relative_root: bool,
     /// Accept markdown content negotiation feature.
     pub accept_markdown: bool,
+    /// Image format negotiation feature.
+    pub image_negotiation: bool,
     /// Default `charset=utf-8` parameter applied to certain `text` responses without one.
     pub text_charset: bool,
     /// Health endpoints feature (`/livez` and `/readyz`).
@@ -184,6 +196,8 @@ impl Default for RequestHandlerOpts {
             page50x: PathBuf::from("./50x.html"),
             #[cfg(feature = "fallback-page")]
             page_fallback: Vec::new(),
+            #[cfg(feature = "fallback-page")]
+            page_fallback_uri_path: None,
             #[cfg(feature = "basic-auth")]
             basic_auth: String::new(),
             index_files: vec!["index.html".into()],
@@ -198,6 +212,7 @@ impl Default for RequestHandlerOpts {
             follow_symlinks: true,
             use_relative_root: false,
             accept_markdown: false,
+            image_negotiation: false,
             text_charset: true,
             health: false,
             shutting_down: Arc::default(),

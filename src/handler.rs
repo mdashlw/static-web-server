@@ -37,7 +37,9 @@ use crate::{
     exts::http::MethodExt,
     health,
     logger::{access, trace_context},
-    maintenance_mode, redirects, rewrites, security_headers,
+    maintenance_mode,
+    negotiation::{image as image_negotiation, markdown as markdown_negotiation},
+    redirects, rewrites, security_headers,
     static_files::{self, HandleOpts},
     text_charset, virtual_hosts,
 };
@@ -172,7 +174,7 @@ impl RequestHandler {
 
                 // Check for markdown content negotiation (only if enabled)
                 let uri_path_md = if self.opts.accept_markdown {
-                    crate::markdown::pre_process(
+                    markdown_negotiation::pre_process(
                         req,
                         base_path,
                         req.uri().path(),
@@ -181,10 +183,25 @@ impl RequestHandler {
                 } else {
                     None
                 };
-                let uri_path = uri_path_md.as_deref().unwrap_or(req.uri().path());
+
+                // Check for image format negotiation (only if enabled)
+                let uri_path_image = if self.opts.image_negotiation && uri_path_md.is_none() {
+                    image_negotiation::pre_process(
+                        req,
+                        base_path,
+                        req.uri().path(),
+                        self.opts.include_hidden,
+                    )
+                } else {
+                    None
+                };
+                let uri_path = uri_path_md
+                    .as_deref()
+                    .or(uri_path_image.as_deref())
+                    .unwrap_or(req.uri().path());
 
                 // Static files
-                let (resp, file_path, is_dir_listing) = match static_files::handle(&HandleOpts {
+                let mut handle_opts = HandleOpts {
                     method: req.method(),
                     headers: req.headers(),
                     #[cfg(feature = "mem-cache")]
@@ -209,9 +226,15 @@ impl RequestHandler {
                     include_hidden,
                     index_files,
                     follow_symlinks,
-                })
-                .await
-                {
+                };
+                let mut result = static_files::handle(&handle_opts).await;
+                // An image variant that can't be served (symlink policy,
+                // permissions) falls back to the original
+                if result.is_err() && uri_path_image.is_some() {
+                    handle_opts.uri_path = req.uri().path();
+                    result = static_files::handle(&handle_opts).await;
+                }
+                let (resp, file_path, is_dir_listing) = match result {
                     Ok(result) => (result.resp, result.file_path, result.is_dir_listing),
                     Err(status) => {
                         #[cfg(feature = "fallback-page")]
@@ -245,6 +268,14 @@ impl RequestHandler {
                 let served_path =
                     custom_headers::served_path(&self.opts, &resp, file_path.as_deref(), base_path);
 
+                // The fallback page serves its own path under the root
+                #[cfg(feature = "fallback-page")]
+                let served_path = if fallback_page::can_serve(&self.opts, req, resp.status()) {
+                    self.opts.page_fallback_uri_path.clone()
+                } else {
+                    served_path
+                };
+
                 // Check for a fallback response
                 #[cfg(feature = "fallback-page")]
                 let resp = fallback_page::post_process(&self.opts, req, resp)?;
@@ -253,13 +284,16 @@ impl RequestHandler {
                 let resp = cors::post_process(self.opts.cors.as_ref(), req, resp)?;
 
                 // Add `Vary: Accept` and set Content-Type for markdown files
-                let resp = crate::markdown::post_process(
+                let resp = markdown_negotiation::post_process(
                     uri_path_md.is_some(),
                     is_dir_listing,
                     file_path.as_deref(),
                     &self.opts,
                     resp,
                 )?;
+
+                // Add `Vary: Accept` for images with format variants
+                let resp = image_negotiation::post_process(&self.opts, req, resp)?;
 
                 // Declare a default charset for `text/*` responses
                 let resp = text_charset::post_process(&self.opts, resp)?;
@@ -375,7 +409,7 @@ mod tests {
             opts: Arc::new(RequestHandlerOpts {
                 log_trace_context: true,
                 log_forwarded_for: true,
-                trusted_proxies: vec![remote_addr.ip()],
+                trusted_proxies: vec![remote_addr.ip().into()],
                 ..Default::default()
             }),
         };

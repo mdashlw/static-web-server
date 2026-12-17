@@ -123,6 +123,25 @@ mod tests {
         assert_eq!(settings.general.directory_listing_size_cache, None);
     }
 
+    #[test]
+    fn image_negotiation_from_cli_and_toml() {
+        let args = ["static-web-server", "--image-negotiation"];
+        let settings = static_web_server::Settings::get_unparsed(false, &args).unwrap();
+        assert!(settings.general.image_negotiation);
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("sws.toml");
+        std::fs::write(&config, "[general]\nimage-negotiation = false\n").unwrap();
+        let args = [
+            "static-web-server",
+            "--config-file",
+            config.to_str().unwrap(),
+            "--image-negotiation",
+        ];
+        let settings = static_web_server::Settings::get_unparsed(false, &args).unwrap();
+        assert!(!settings.general.image_negotiation);
+    }
+
     fn settings_from_toml(toml: &str) -> static_web_server::Result<static_web_server::Settings> {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("sws.toml");
@@ -140,6 +159,66 @@ mod tests {
             Ok(_) => panic!("settings must be rejected:\n{toml}"),
             Err(err) => format!("{err:#}"),
         }
+    }
+
+    #[test]
+    fn toml_trusted_proxies_accept_mixed_addresses_and_networks() {
+        let settings = settings_from_toml(
+            "[general]\n\
+             trusted-proxies = [\"192.0.2.1\", \"198.51.100.0/24\", \"2001:db8::/64\"]\n",
+        )
+        .unwrap();
+
+        let proxies = &settings.general.trusted_proxies;
+
+        assert_eq!(proxies.len(), 3);
+        assert!(proxies[0].contains("192.0.2.1".parse().unwrap()));
+        assert!(proxies[1].contains("198.51.100.42".parse().unwrap()));
+        assert!(proxies[2].contains("2001:db8::42".parse().unwrap()));
+
+        assert!(!proxies[0].contains("192.0.2.2".parse().unwrap()));
+        assert!(!proxies[1].contains("198.51.101.1".parse().unwrap()));
+        assert!(!proxies[2].contains("2001:db8:0:1::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn toml_trusted_proxies_reject_invalid_networks() {
+        for value in ["192.0.2.0/33", "2001:db8::/129", "192.0.2.1/24", "invalid"] {
+            let config = format!("[general]\ntrusted-proxies = [\"{value}\"]\n");
+
+            assert!(
+                settings_from_toml(&config).is_err(),
+                "accepted invalid trusted proxy: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_trusted_proxies_override_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("sws.toml");
+
+        std::fs::write(
+            &config,
+            "[general]\ntrusted-proxies = [\"198.51.100.0/24\"]\n",
+        )
+        .unwrap();
+
+        let args = [
+            "static-web-server",
+            "--config-file",
+            config.to_str().unwrap(),
+            "--trusted-proxies",
+            "192.0.2.0/24",
+        ];
+
+        let settings = static_web_server::Settings::get_unparsed(false, &args).unwrap();
+
+        let proxies = &settings.general.trusted_proxies;
+
+        assert_eq!(proxies.len(), 1);
+        assert!(proxies[0].contains("198.51.100.42".parse().unwrap()));
+        assert!(!proxies[0].contains("192.0.2.42".parse().unwrap()));
     }
 
     #[test]

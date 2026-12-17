@@ -5,10 +5,10 @@
 
 //! The server configuration file options (manifest)
 
+use crate::settings::trusted_proxy::TrustedProxy;
 use headers::HeaderMap;
 use serde::Deserialize;
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use std::net::IpAddr;
 use std::path::Path;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -454,21 +454,25 @@ pub struct General {
     pub access_log_format: Option<String>,
 
     /// Log remote address feature.
+    /// Without `access-log-format`, the `response` line logs it as `network.peer.address`, and as `client.address` unless a proxy header gives the client.
     pub log_remote_address: Option<bool>,
 
     /// Log the X-Real-IP header.
     /// The proxy must overwrite the header. If the request has more than one X-Real-IP line, nothing is logged.
+    /// Without `access-log-format`, the `response` line logs it as `client.address`, unless `log-forwarded-for` gives one.
     pub log_x_real_ip: Option<bool>,
 
     /// Log the client address from the X-Forwarded-For header.
     /// It is the rightmost address not in `trusted_proxies`, so every proxy in the chain must be listed
     /// and must append to or overwrite the header itself.
     /// Entries must be bare IP addresses. If one that is reached is empty or can't be parsed (e.g. `ip:port`), nothing is logged.
+    /// Without `access-log-format`, the `response` line logs it as `client.address`.
     pub log_forwarded_for: Option<bool>,
 
-    /// Proxy IPs to log the X-Real-IP and X-Forwarded-For headers from.
-    /// Exact IPs only, no ranges. The headers are not logged when unset.
-    pub trusted_proxies: Option<Vec<IpAddr>>,
+    /// Proxy IP addresses and CIDR networks to log the X-Real-IP and X-Forwarded-For headers from.
+    /// CIDR networks must have zero host bits.
+    /// The headers are not logged when unset.
+    pub trusted_proxies: Option<Vec<TrustedProxy>>,
 
     /// Log the trace context of the `traceparent` header, taken from any client.
     pub log_trace_context: Option<bool>,
@@ -490,6 +494,9 @@ pub struct General {
 
     /// Accept markdown content negotiation feature.
     pub accept_markdown: Option<bool>,
+
+    /// Image format negotiation feature.
+    pub image_negotiation: Option<bool>,
 
     /// Set a default `charset=utf-8` parameter for `text/*` responses.
     pub text_charset: Option<bool>,

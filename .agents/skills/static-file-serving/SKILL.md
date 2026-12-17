@@ -67,7 +67,7 @@ Both arrays in `control_headers.rs` must stay sorted (`binary_search`). Override
 
 ## Byte Ranges (`response/range.rs`)
 
-`Range: bytes=` → 206 with `Content-Range`; unsatisfiable → 416. Partial responses are never dynamically compressed.
+`Range: bytes=` → 206 with `Content-Range`; unsatisfiable → 416. Partial responses are never dynamically compressed. `Range` and `If-Range` are read for `GET` only (RFC 9110, section 14.2): `HEAD` gets the 200 headers of the whole file.
 
 ## Memory Cache (`[advanced.memory-cache]`, `mem-cache` feature)
 
@@ -81,8 +81,13 @@ Entries are keyed by `(path, ContentCoding)`, so a pre-compressed variant is cac
 
 ## Fallback and Error Pages
 
-- `--page-fallback <file>` (`fallback-page` feature; path **not** relative to the root): served with 200 for `GET` requests that would 404, except missing assets, which keep 404: `Sec-Fetch-Dest` other than a document or frame, or, without that header, a non-HTML extension (`/favicon.ico`) not asking for `text/html`
+- `--page-fallback <file>` (`fallback-page` feature; path **not** relative to the root, but it must resolve inside the root after `..` and symlinks, or startup fails; a missing file leaves the feature off): served with 200 for `GET` requests that would 404, except missing assets, which keep 404: `Sec-Fetch-Dest` other than a document or frame, or, without that header, a non-HTML extension (`/favicon.ico`) not asking for `text/html`
 - `--page404` (`./404.html`), `--page50x` (`./50x.html`): loaded at startup; relative paths resolve under the root; missing file → generic message
+
+## Image Negotiation (`--image-negotiation`, default `false`)
+
+- `GET`/`HEAD` for `.jpg`/`.jpeg`/`.png`/`.gif` → serve `<path>.avif` or `<path>.webp` when `Accept` names `image/avif`/`image/webp` (wildcards don't count) with a weight at least that of the original; server preference AVIF, then WebP. The original must exist; a variant that fails to serve (symlink policy, permissions) falls back to it
+- All `GET`/`HEAD` responses for those extensions carry `Vary: Accept`, whether a variant exists or not. Content-Type, ETag and ranges come from the variant; `Cache-Control` matches the requested URI, custom headers match both it and the variant served (`**/*.jpg` and `**/*.avif`)
 
 ## Markdown Negotiation (`--accept-markdown`, default `false`)
 
@@ -92,7 +97,7 @@ Entries are keyed by `(path, ContentCoding)`, so a pre-compressed variant is cac
 
 ## Advanced TOML Rules
 
-TOML-only, glob `source` matched against the URI path, arrays of tables:
+TOML-only, glob `source` matched against the URI path, arrays of tables. When `--page-fallback` answers a request, header rules are also matched against the fallback page's own path under the root (`/index.html`), so a rule like `source = "**/*.html"` reaches client-side routes:
 
 ```toml
 [advanced]

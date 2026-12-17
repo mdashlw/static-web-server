@@ -11,7 +11,9 @@ use crate::settings::cli::General;
 use crate::{
     Context, Result, compression_static, control_headers, cors, etag, health, helpers,
     logger::{self, trace_context},
-    maintenance_mode, security_headers,
+    maintenance_mode,
+    negotiation::image as image_negotiation,
+    security_headers,
 };
 
 #[cfg(feature = "directory-listing")]
@@ -178,7 +180,7 @@ pub(super) fn init(general: &General, advanced: Option<Advanced>) -> Result<Hand
 
     // Fallback page
     #[cfg(feature = "fallback-page")]
-    fallback_page::init(&general.page_fallback, &mut handler_opts);
+    fallback_page::init(&general.page_fallback, &mut handler_opts)?;
 
     // Pre-cache custom 404/50x bodies so error responses never touch disk
     // on the async hot path. See `error_page::PAGE_CACHE`.
@@ -223,6 +225,9 @@ pub(super) fn init(general: &General, advanced: Option<Advanced>) -> Result<Hand
 
     // Pre-compressed static files
     compression_static::init(general.compression_static, &mut handler_opts);
+
+    // Image format negotiation
+    image_negotiation::init(general.image_negotiation, &mut handler_opts);
 
     // Auto-compression based on Accept-Encoding header
     #[cfg(any(

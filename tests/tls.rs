@@ -197,10 +197,23 @@ mod settings_tests {
 mod test_helpers {
     use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
     use std::sync::Arc;
+    use tokio_rustls::rustls::crypto::CryptoProvider;
     use tokio_rustls::rustls::{
         ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
         client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     };
+
+    #[cfg(feature = "tls-fips")]
+    fn crypto_provider() -> Arc<CryptoProvider> {
+        Arc::new(tokio_rustls::rustls::crypto::default_fips_provider())
+    }
+
+    #[cfg(all(feature = "tls-ring", not(feature = "tls-fips")))]
+    fn crypto_provider() -> Arc<CryptoProvider> {
+        // rustls 0.23.48+ deprecates ring::default_provider(); older 0.23.x does not.
+        #[allow(deprecated)]
+        Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+    }
 
     /// Maximum time any single test operation is allowed to take.
     pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -296,7 +309,9 @@ mod test_helpers {
             }
         }
 
-        let mut cfg = ClientConfig::builder()
+        let mut cfg = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .expect("safe default TLS protocol versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify))
             .with_no_client_auth();
@@ -804,15 +819,37 @@ mod live_http1_tls_tests {
 #[cfg(all(feature = "tls", feature = "http2"))]
 #[cfg(test)]
 mod live_http2_tls_tests {
-    use http::StatusCode;
-    use http_body_util::Empty;
-    use hyper::Request;
+    use http::{Method, StatusCode, Version};
+    use http_body_util::{BodyExt, Empty};
+    use hyper::{Request, Response, body::Incoming};
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use rustls_pki_types::ServerName;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::TlsConnector;
 
     use super::test_helpers::*;
+
+    async fn https_get_http1_with_alpn(
+        port: u16,
+        path: &str,
+        alpn: &[&str],
+    ) -> (Option<Vec<u8>>, StatusCode, Version) {
+        let tls_stream = tls_connect(port, alpn).await;
+        let negotiated = tls_stream.get_ref().1.alpn_protocol().map(Vec::from);
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .expect("HTTP/1 handshake");
+        tokio::spawn(conn);
+
+        let req = Request::builder()
+            .uri(path)
+            .header("host", format!("localhost:{port}"))
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.expect("send HTTP/1 request");
+        (negotiated, resp.status(), resp.version())
+    }
 
     async fn https_get_http2(port: u16, path: &str) -> StatusCode {
         let req = Request::builder()
@@ -823,6 +860,13 @@ mod live_http2_tls_tests {
     }
 
     async fn https_send_http2(port: u16, req: Request<Empty<bytes::Bytes>>) -> StatusCode {
+        https_send_http2_response(port, req).await.status()
+    }
+
+    async fn https_send_http2_response(
+        port: u16,
+        req: Request<Empty<bytes::Bytes>>,
+    ) -> Response<Incoming> {
         let cfg = tls_client_config(&["h2"]);
         let connector = TlsConnector::from(cfg);
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -840,11 +884,7 @@ mod live_http2_tls_tests {
                 .expect("HTTP/2 handshake");
         tokio::spawn(conn);
 
-        sender
-            .send_request(req)
-            .await
-            .expect("send request")
-            .status()
+        sender.send_request(req).await.expect("send request")
     }
 
     #[tokio::test]
@@ -1009,6 +1049,254 @@ mod live_http2_tls_tests {
             .expect("second connection not accepted after the first one closed");
 
         drop(second);
+        shutdown_server(cancel_tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn head_requests_return_empty_body_without_protocol_error() {
+        let (port, cancel_tx, handle) = spawn_server(&["--http2"]);
+        wait_for_server(port).await;
+
+        let file_len = std::fs::metadata("tests/fixtures/public/index.htm")
+            .unwrap()
+            .len();
+        let br_len = std::fs::metadata("tests/fixtures/public/index.htm.br")
+            .unwrap()
+            .len();
+
+        // Identity file HEAD over HTTP/2.
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("https://localhost:{port}/index.htm"))
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = tokio::time::timeout(TIMEOUT, https_send_http2_response(port, req))
+            .await
+            .expect("identity HEAD timed out");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-length"], file_len.to_string());
+        let body = tokio::time::timeout(TIMEOUT, resp.into_body().collect())
+            .await
+            .expect("identity HEAD body timed out")
+            .expect("identity HEAD body must not fail with PROTOCOL_ERROR")
+            .to_bytes();
+        assert!(body.is_empty());
+
+        // HEAD with `Range` over HTTP/2, which is ignored.
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("https://localhost:{port}/index.htm"))
+            .header("range", "bytes=0-9")
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = tokio::time::timeout(TIMEOUT, https_send_http2_response(port, req))
+            .await
+            .expect("range HEAD timed out");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-length"], file_len.to_string());
+        assert!(resp.headers().get("content-range").is_none());
+        let body = tokio::time::timeout(TIMEOUT, resp.into_body().collect())
+            .await
+            .expect("range HEAD body timed out")
+            .expect("range HEAD body must not fail with PROTOCOL_ERROR")
+            .to_bytes();
+        assert!(body.is_empty());
+
+        // Pre-compressed variant HEAD over HTTP/2.
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("https://localhost:{port}/index.htm"))
+            .header("accept-encoding", "br")
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = tokio::time::timeout(TIMEOUT, https_send_http2_response(port, req))
+            .await
+            .expect("pre-compressed HEAD timed out");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["content-encoding"], "br");
+        assert_eq!(resp.headers()["content-length"], br_len.to_string());
+        let body = tokio::time::timeout(TIMEOUT, resp.into_body().collect())
+            .await
+            .expect("pre-compressed HEAD body timed out")
+            .expect("pre-compressed HEAD body must not fail with PROTOCOL_ERROR")
+            .to_bytes();
+        assert!(body.is_empty());
+
+        shutdown_server(cancel_tx, handle).await;
+    }
+
+    #[cfg(feature = "mem-cache")]
+    #[tokio::test]
+    async fn head_cached_file_returns_empty_body_without_protocol_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("mem_cache.toml");
+        std::fs::write(
+            &config_path,
+            "[advanced.memory-cache]\ncapacity = 100\nttl = 60\ntti = 30\nmax-file-size = 1024\n",
+        )
+        .unwrap();
+        let config_arg = config_path.to_str().unwrap();
+
+        let (port, cancel_tx, handle) = spawn_server(&["--http2", "--config-file", config_arg]);
+        wait_for_server(port).await;
+
+        let file_len = std::fs::metadata("tests/fixtures/public/index.htm")
+            .unwrap()
+            .len();
+
+        // Warm the in-memory cache via GET.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("https://localhost:{port}/index.htm"))
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = tokio::time::timeout(TIMEOUT, https_send_http2_response(port, req))
+            .await
+            .expect("warm GET timed out");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = tokio::time::timeout(TIMEOUT, resp.into_body().collect())
+            .await
+            .expect("warm GET body timed out")
+            .expect("warm GET body failed");
+
+        // HEAD on the cached entry must return X-Cache: HIT and 0 body bytes.
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("https://localhost:{port}/index.htm"))
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = tokio::time::timeout(TIMEOUT, https_send_http2_response(port, req))
+            .await
+            .expect("cached HEAD timed out");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()["x-cache"], "HIT");
+        assert_eq!(resp.headers()["content-length"], file_len.to_string());
+        let body = tokio::time::timeout(TIMEOUT, resp.into_body().collect())
+            .await
+            .expect("cached HEAD body timed out")
+            .expect("cached HEAD body must not fail with PROTOCOL_ERROR")
+            .to_bytes();
+        assert!(body.is_empty());
+
+        shutdown_server(cancel_tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn serves_http1_when_client_offers_http1_alpn() {
+        let (port, cancel_tx, handle) = spawn_server(&["--http2"]);
+        wait_for_server(port).await;
+
+        let (negotiated, status, version) = tokio::time::timeout(
+            TIMEOUT,
+            https_get_http1_with_alpn(port, "/index.htm", &["http/1.1"]),
+        )
+        .await
+        .expect("request timed out");
+        assert_eq!(negotiated.as_deref(), Some(b"http/1.1".as_slice()));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(version, Version::HTTP_11);
+
+        shutdown_server(cancel_tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn serves_http1_when_client_offers_no_alpn() {
+        let (port, cancel_tx, handle) = spawn_server(&["--http2"]);
+        wait_for_server(port).await;
+
+        let (negotiated, status, version) =
+            tokio::time::timeout(TIMEOUT, https_get_http1_with_alpn(port, "/index.htm", &[]))
+                .await
+                .expect("request timed out");
+        assert_eq!(negotiated, None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(version, Version::HTTP_11);
+
+        shutdown_server(cancel_tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn serves_http2_when_client_offers_h2_and_http1_alpn() {
+        let (port, cancel_tx, handle) = spawn_server(&["--http2"]);
+        wait_for_server(port).await;
+
+        let (negotiated, status, version) = tokio::time::timeout(TIMEOUT, async {
+            let tls_stream = tls_connect(port, &["h2", "http/1.1"]).await;
+            let negotiated = tls_stream.get_ref().1.alpn_protocol().map(Vec::from);
+
+            let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                TokioExecutor::new(),
+                TokioIo::new(tls_stream),
+            )
+            .await
+            .expect("HTTP/2 handshake");
+            tokio::spawn(conn);
+
+            let req = Request::builder()
+                .uri(format!("https://localhost:{port}/index.htm"))
+                .body(Empty::<bytes::Bytes>::new())
+                .unwrap();
+            let resp = sender.send_request(req).await.expect("send HTTP/2 request");
+            (negotiated, resp.status(), resp.version())
+        })
+        .await
+        .expect("request timed out");
+
+        assert_eq!(negotiated.as_deref(), Some(b"h2".as_slice()));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(version, Version::HTTP_2);
+
+        shutdown_server(cancel_tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn http1_fallback_enforces_max_header_size() {
+        let limit = 4096usize;
+        let limit_str = limit.to_string();
+        let (port, cancel_tx, handle) = spawn_server(&["--http2", "--max-header-size", &limit_str]);
+        wait_for_server(port).await;
+
+        let build_head = |complete: bool| {
+            let start = b"GET /index.htm HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
+            let end: &[u8] = if complete {
+                b"\r\nConnection: close\r\n\r\n"
+            } else {
+                b""
+            };
+            let mut head = start.to_vec();
+            head.resize(limit - end.len(), b'a');
+            head.extend_from_slice(end);
+            head
+        };
+
+        for (complete, expected) in [
+            (true, "HTTP/1.1 200 OK"),
+            (false, "HTTP/1.1 431 Request Header Fields Too Large"),
+        ] {
+            let status = tokio::time::timeout(TIMEOUT, async {
+                let mut tls_stream = tls_connect(port, &["http/1.1"]).await;
+                tls_stream
+                    .write_all(&build_head(complete))
+                    .await
+                    .expect("write HTTP/1 head");
+                tls_stream.flush().await.expect("flush HTTP/1 head");
+
+                let mut received = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = tls_stream.read(&mut buf).await {
+                    received.extend_from_slice(&buf[..n]);
+                }
+                String::from_utf8_lossy(&received)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .await
+            .expect("request timed out");
+            assert_eq!(status, expected, "complete={complete}");
+        }
+
         shutdown_server(cancel_tx, handle).await;
     }
 }
